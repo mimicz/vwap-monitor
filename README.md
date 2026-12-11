@@ -1,0 +1,99 @@
+# 台股當沖 5 分 K + VWAP 監控與回測工具 (`vwap-monitor`)
+
+結合 **富邦新一代 API (`fubon-neo`)** 與 **臺灣證券交易所 OpenAPI** 的台股盤中 5 分 K + VWAP 標準差通道監控、自動選股與歷史回測工具。
+
+> **安全邊界聲明**：本專案**嚴格僅做行情查詢、策略計算與訊號推播**，不包含任何自動下單或委託 API；所有帳號、憑證與推播 Token 皆存放於本機 `.env`（已於 `.gitignore` 排除），絕不寫入程式碼或日誌。
+
+---
+
+## 核心功能
+
+- **多空雙向選股 (`fubon_stock_screener.py`)**
+  - 盤前初篩（免金鑰，證交所 OpenAPI）：20–40 元、昨量 ≥ 20,000 張、排除注意股／處置股與原型 ETF。
+  - 早盤即時複篩（富邦 Snapshot）：搭配 **近 20 日平均日振幅 ≥ 3.5%** 高波動濾網、開幅 `-3% ~ +3%`、早盤漲跌 `-3% ~ +6%` 與早盤量 ≥ 3,000 張，並附上 14 日滾動 **RVOL** 參考標籤。
+- **盤中 5 分 K + VWAP ±1σ / ±2σ 即時監控 (`fubon_vwap_monitor.py`)**
+  - 共用核心 [strategy_core.py](strategy_core.py) 確保監控與回測邏輯 100% 一致。
+  - **做多訊號（`09:20–12:00`）**：`A級｜出量突破早盤高點`、`B級｜回踩均價線轉強`（含 `<= +1σ` 防追高護欄）。
+  - **做空訊號（`09:20–11:00`）**：`反彈不過均價線續殺`（含 `> -2σ` 防追空地板護欄），並自動追蹤「**空單買進回補（停利／停損）**」提醒。
+  - **真實成本追蹤 (`positions.txt`) 與觀察清單 (`watchlist.txt`) 盤中熱重載**：盤中編輯存檔即於下一次 5 分鐘巡檢生效，免重開程式。
+  - **多通道即時推播**：支援 **LINE Messaging API**、**Telegram Bot API**、**Windows 原生桌面通知**，並自動寫入每日 `logs/signals_YYYYMMDD.csv` 供複盤。
+- **歷史回測工具 (`fubon_vwap_backtester.py`)**
+  - 支援富邦 API 真實 5 分 K（`--source fubon`）、本機 CSV（`--source csv`）與免金鑰內建範例（`--demo`）。
+  - 支援雙向回測（`--side long|short|both`）、自訂手續費折扣（`--cost-rate 0.0024`）、舊版對照（`--compare-v1`）與 CSV 明細匯出。
+
+---
+
+## 快速開始
+
+### 1. 建立虛擬環境並安裝相依套件
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 2. 建立本機設定檔 `.env`
+複製 `.env.example` 為 `.env`，填入富邦 API 帳號／憑證路徑與 LINE 或 Telegram 推播金鑰：
+```powershell
+Copy-Item .env.example .env
+```
+
+### 3. 測試推播連線
+```powershell
+# 測試 LINE 推播
+.venv\Scripts\python.exe test_line.py
+
+# 查詢 Telegram Chat ID 與測試推播
+.venv\Scripts\python.exe test_telegram.py --get-chat-id
+.venv\Scripts\python.exe test_telegram.py
+
+# 測試 Windows 桌面通知
+.venv\Scripts\python.exe fubon_vwap_monitor.py --test-notify
+```
+
+### 4. 常用執行指令
+```powershell
+# 09:15 自動早盤複篩並接續盤中監控（或直接雙擊 run_morning_auto.bat）
+.venv\Scripts\python.exe fubon_vwap_monitor.py --auto-screen
+
+# 依 watchlist.txt 啟動盤中監控（或直接雙擊 run_monitor.bat）
+.venv\Scripts\python.exe fubon_vwap_monitor.py --watchlist-file watchlist.txt
+
+# 盤中追蹤真實成交部位（複製 positions.txt.example 為 positions.txt，格式：代號,LONG/SHORT,成交均價,張數）
+
+# 免金鑰回測範例（含舊版 v1 vs 最新 v3 對照）
+.venv\Scripts\python.exe fubon_vwap_backtester.py --demo --compare-v1
+
+# 接富邦 API 雙向回測（3 折手續費試算）
+.venv\Scripts\python.exe fubon_vwap_backtester.py --source fubon --symbol 2409 --start 2026-11-10 --end 2026-12-10 --cost-rate 0.0024 --side both --compare-v1
+
+# 執行完整單元測試（26 項）
+.venv\Scripts\python.exe -m unittest discover -s . -p "test_*.py" -v
+```
+
+### 5. 設定 Windows 每日開盤排程（選用）
+```powershell
+powershell -ExecutionPolicy Bypass -File .\register_schedule.ps1
+```
+排程將於每週一至週五 `08:50` 自動執行 `run_morning_auto.bat --scheduled`（內建台灣國定休市日跳過機制）。
+
+---
+
+## 專案結構
+
+| 檔案 | 說明 |
+| :--- | :--- |
+| `strategy_core.py` | 共用策略核心（VWAP、±1σ / ±2σ 通道、多空訊號與出場規則） |
+| `rvol_cache.py` | 14 日 RVOL 基準快取與 20 日平均日振幅快取模組 |
+| `fubon_stock_screener.py` | 證交所盤前初篩 ＋ 富邦早盤多空即時複篩 |
+| `fubon_vwap_monitor.py` | 盤中 5 分 K 監控、熱重載、多通道推播與複盤 CSV 記錄 |
+| `fubon_vwap_backtester.py` | 歷史 5 分 K 策略回測與版本對照工具 |
+| `telegram_notify.py` | Telegram Bot API 推播模組 |
+| `windows_notify.py` | Windows 原生 Toast / NotifyIcon 桌面通知模組 |
+| `run_morning_auto.bat` / `run_monitor.bat` | Windows 一鍵啟動批次檔 |
+| `register_schedule.ps1` | Windows 工作排程器註冊腳本 |
+| `test_*.py` | 單元測試與推播連線測試工具 |
+
+---
+
+## 免責聲明
+本工具僅供個人行情監控與歷史策略研究參考，不構成任何投資建議；實際交易仍須留意券商當沖資格、平盤下放空限制、滑價與手續費成本，投資風險請自行評估。

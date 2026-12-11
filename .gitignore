@@ -1,0 +1,31 @@
+# 機密設定與憑證（嚴禁提交）
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Python 環境與快取
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 執行紀錄與暫存資料
+logs/
+log/
+cache/
+*.log
+*.csv
+watchlist.txt
+positions.txt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

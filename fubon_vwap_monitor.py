@@ -1,0 +1,1766 @@
+#!/usr/bin/env python3
+"""
+富邦新一代 API (fubon_neo) 盤中 5 分 K + VWAP 起漲／起跌訊號監控與 LINE 推播工具
+==========================================================================
+用途：
+  - 盤中每 5 分鐘（K 棒收定後 5 秒）自動抓取指定標的之即時報價與 5 分 K 線
+  - 計算真實成交量加權均價（VWAP），並套用「起漲點／起跌點」與「跳空開高出貨過濾」規則
+  - 觸發訊號時透過 LINE Messaging API 推播至個人 LINE，並寫入 logs/signals_YYYYMMDD.csv
+  - 內建交易日／休市日檢查、API 429 限速指數退避重試、斷線自動重連與開收盤狀態推播
+
+安全邊界：
+  - 本工具僅做行情查詢與訊號推播，嚴禁串接或執行任何自動下單功能。
+  - 所有帳號、密碼、憑證與 LINE Token 僅存於本機 .env，絕不寫入程式碼或日誌。
+
+執行方式：
+  python fubon_vwap_monitor.py                     # 盤中持續每 5 分鐘監控（09:20–13:25）
+  python fubon_vwap_monitor.py --once              # 立即單次檢查一次
+  python fubon_vwap_monitor.py --once --dump-raw   # 單次檢查並印出富邦 API 原始欄位結構
+  python fubon_vwap_monitor.py --once --dry-run    # 單次檢查但不實際發送 LINE 推播
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import math
+import os
+import sys
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypeVar
+from zoneinfo import ZoneInfo
+
+import requests
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+from rvol_cache import (
+    build_or_update_rvol_cache,
+    build_or_update_volatility_cache,
+    calc_rvol,
+    format_rvol_tag,
+    load_rvol_cache,
+    load_volatility_cache,
+)
+from strategy_core import (
+    Candle,
+    StrategyParams,
+    compute_vwap_and_bands,
+    evaluate_bar_signals,
+    evaluate_long_exit,
+    evaluate_short_exit,
+    extract_hhmm,
+    round_down_tw_tick,
+    round_up_tw_tick,
+)
+from telegram_notify import is_telegram_notify_enabled, send_telegram_message
+from windows_notify import send_windows_notification
+
+TZ_TAIPEI = ZoneInfo("Asia/Taipei")
+LINE_PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
+LOGS_DIR = Path(__file__).resolve().parent / "logs"
+DEFAULT_POSITIONS_PATH = Path(__file__).resolve().parent / "positions.txt"
+
+T = TypeVar("T")
+
+# 台灣證券交易所已知國定休市日（2026–2027 主要休市日；颱風假／補假可於 .env 的 EXTRA_HOLIDAYS 補充）
+DEFAULT_TW_HOLIDAYS: Dict[str, str] = {
+    # 2026
+    "2026-01-01": "中華民國開國紀念日",
+    "2026-02-12": "農曆春節假期（市場無交易）",
+    "2026-02-13": "農曆春節假期（市場無交易）",
+    "2026-02-16": "農曆除夕",
+    "2026-02-17": "農曆春節初一",
+    "2026-02-18": "農曆春節初二",
+    "2026-02-19": "農曆春節初三",
+    "2026-02-20": "農曆春節補假",
+    "2026-02-27": "和平紀念日補假",
+    "2026-04-03": "兒童節補假",
+    "2026-04-06": "民族掃墓節補假",
+    "2026-05-01": "勞動節",
+    "2026-06-19": "端午節",
+    "2026-09-25": "中秋節",
+    "2026-10-09": "國慶日補假",
+    # 2027
+    "2027-01-01": "中華民國開國紀念日",
+    "2027-02-05": "農曆除夕",
+    "2027-02-08": "農曆春節假期",
+    "2027-02-09": "農曆春節假期",
+    "2027-02-10": "農曆春節假期",
+    "2027-03-01": "和平紀念日補假",
+    "2027-04-05": "兒童節／民族掃墓節",
+    "2027-05-01": "勞動節",
+    "2027-06-09": "端午節",
+    "2027-09-15": "中秋節",
+    "2027-10-11": "國慶日補假",
+}
+
+CSV_HEADERS = [
+    "logged_at",
+    "bar_time",
+    "bar_timestamp",
+    "symbol",
+    "name",
+    "direction",
+    "signal_type",
+    "close",
+    "chg_pct",
+    "vwap",
+    "vol_ratio",
+    "gap_pct",
+    "gap_filter_active",
+    "line_sent",
+]
+
+
+@dataclass
+class SignalEvent:
+    bar_time: str
+    bar_timestamp: str
+    symbol: str
+    name: str
+    direction: str          # LONG / SHORT / SHORT_COVER / WARN
+    signal_type: str        # 訊號中文名稱
+    close: float
+    chg_pct: float
+    vwap: float
+    vol_ratio: float
+    gap_pct: float
+    gap_filter_active: bool
+    message: str
+
+
+@dataclass
+class ActiveShortPosition:
+    entry_time: str
+    entry_timestamp: str
+    entry_price: float
+    entry_vwap: float
+
+
+@dataclass
+class ManualPosition:
+    symbol: str
+    side: str               # "LONG" | "SHORT"
+    entry_price: float
+    lots: int = 1
+
+    def key(self) -> Tuple[str, str, float]:
+        return (self.symbol, self.side, round(self.entry_price, 4))
+
+
+def load_positions_file(path: Path = DEFAULT_POSITIONS_PATH) -> List[ManualPosition]:
+    """
+    讀取真實成交部位追蹤檔（positions.txt）。
+    格式：代號,方向(LONG/SHORT/多/空),成交均價[,張數]
+    忽略空白行、# 註解行與格式不完整行（絕不中斷盤中監控）。
+    """
+    if not path.exists():
+        return []
+
+    positions: List[ManualPosition] = []
+    side_alias = {
+        "LONG": "LONG",
+        "BUY": "LONG",
+        "L": "LONG",
+        "多": "LONG",
+        "買": "LONG",
+        "買進": "LONG",
+        "SHORT": "SHORT",
+        "SELL": "SHORT",
+        "S": "SHORT",
+        "空": "SHORT",
+        "賣": "SHORT",
+        "賣出": "SHORT",
+        "放空": "SHORT",
+    }
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return []
+
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.replace("，", ",").replace("\t", ",").split(",") if p.strip()]
+        if len(parts) < 3:
+            continue
+        sym = parts[0].upper()
+        side = side_alias.get(parts[1].upper()) or side_alias.get(parts[1])
+        if not side:
+            continue
+        try:
+            entry_price = float(parts[2])
+        except ValueError:
+            continue
+        if entry_price <= 0:
+            continue
+        lots = 1
+        if len(parts) >= 4:
+            try:
+                lots = max(1, int(float(parts[3])))
+            except ValueError:
+                lots = 1
+        positions.append(ManualPosition(symbol=sym, side=side, entry_price=entry_price, lots=lots))
+
+    return positions
+
+
+def sync_positions_if_updated(
+    current_positions: List[ManualPosition],
+    positions_path: Path,
+    *,
+    last_mtime_ns: Optional[int],
+    logger: logging.Logger,
+) -> Tuple[List[ManualPosition], bool, Optional[int]]:
+    """
+    盤中熱重載 positions.txt：
+    若檔案修改時間變動，重新載入使用者真實成交部位，回傳 (最新部位清單, 是否有變更, 最新 mtime_ns)。
+    """
+    if not positions_path.exists():
+        if current_positions:
+            logger.info("[部位追蹤] %s 已移除，清空手動部位追蹤。", positions_path.name)
+            return [], True, None
+        return [], False, None
+
+    try:
+        mtime_ns = positions_path.stat().st_mtime_ns
+    except OSError:
+        return current_positions, False, last_mtime_ns
+
+    if last_mtime_ns is not None and mtime_ns == last_mtime_ns:
+        return current_positions, False, last_mtime_ns
+
+    loaded = load_positions_file(positions_path)
+    changed = loaded != current_positions
+    if changed:
+        summary = ", ".join(
+            f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f}x{p.lots}張)"
+            for p in loaded
+        ) or "（無追蹤中部位）"
+        logger.info("[部位追蹤] 偵測到 %s 變更 -> %s", positions_path.name, summary)
+    return loaded, changed, mtime_ns
+
+
+def setup_logger(now_dt: Optional[datetime] = None) -> logging.Logger:
+    """初始化同時輸出到終端機與 logs/monitor_YYYYMMDD.log 的日誌器。"""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    dt = now_dt or datetime.now(TZ_TAIPEI)
+    log_path = LOGS_DIR / f"monitor_{dt.strftime('%Y%m%d')}.log"
+
+    logger = logging.getLogger("fubon_vwap_monitor")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+
+    fmt = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(fmt)
+    logger.addHandler(stream_handler)
+
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(fmt)
+    logger.addHandler(file_handler)
+
+    return logger
+
+
+def get_env_required(key: str) -> str:
+    val = os.getenv(key, "").strip()
+    if not val:
+        raise RuntimeError(f"缺少必要環境變數：{key}（請檢查 .env 或系統環境變數）")
+    return val
+
+
+def parse_date_set(env_value: str) -> Set[str]:
+    """解析以逗號分隔的 YYYY-MM-DD 日期清單。"""
+    result: Set[str] = set()
+    for part in env_value.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            result.add(cleaned)
+    return result
+
+
+def is_trading_day(
+    target_date: date,
+    extra_holidays: Optional[Set[str]] = None,
+    force_trading_days: Optional[Set[str]] = None,
+) -> Tuple[bool, str]:
+    """檢查指定日期是否為台股交易日，回傳 (是否開市, 說明原因)。"""
+    date_str = target_date.strftime("%Y-%m-%d")
+
+    if force_trading_days and date_str in force_trading_days:
+        return True, "強制指定為交易日"
+
+    if target_date.weekday() >= 5:
+        weekday_zh = "週六" if target_date.weekday() == 5 else "週日"
+        return False, f"{weekday_zh}休市"
+
+    if extra_holidays and date_str in extra_holidays:
+        return False, "自訂休市日（EXTRA_HOLIDAYS）"
+
+    if date_str in DEFAULT_TW_HOLIDAYS:
+        return False, f"國定休市日（{DEFAULT_TW_HOLIDAYS[date_str]}）"
+
+    return True, "正常交易日"
+
+
+def as_dict(obj: Any) -> dict:
+    """相容 dict 與 SDK 物件回傳格式，統一轉為 dict。"""
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "__dict__"):
+        return dict(vars(obj))
+    return {}
+
+
+def send_line_message(
+    text: str,
+    token: str,
+    user_id: str,
+    dry_run: bool = False,
+    max_retries: int = 2,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """透過 LINE Messaging API 發送 Push 推播訊息（含暫時性錯誤重試）。"""
+    log = logger or logging.getLogger("fubon_vwap_monitor")
+
+    if dry_run:
+        log.info("[DRY-RUN] 略過實際 LINE 推播，訊息內容：\n%s", text)
+        return False
+
+    if not token or not user_id:
+        return False
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "to": user_id,
+        "messages": [{"type": "text", "text": text[:4900]}],
+    }
+
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.post(
+                LINE_PUSH_ENDPOINT, headers=headers, json=payload, timeout=10
+            )
+            if resp.status_code == 200:
+                return True
+
+            retryable = resp.status_code == 429 or resp.status_code >= 500
+            log.warning(
+                "[LINE 推播失敗] HTTP %s: %s（第 %d/%d 次）",
+                resp.status_code,
+                resp.text[:300],
+                attempt + 1,
+                max_retries + 1,
+            )
+            if not retryable or attempt >= max_retries:
+                return False
+        except requests.RequestException as exc:
+            log.warning(
+                "[LINE 連線錯誤] %s（第 %d/%d 次）",
+                exc,
+                attempt + 1,
+                max_retries + 1,
+            )
+            if attempt >= max_retries:
+                return False
+
+        time.sleep(1.5 * (2 ** attempt))
+
+    return False
+
+
+def append_signals_to_csv(
+    events: List[SignalEvent],
+    line_sent: bool,
+    now_dt: Optional[datetime] = None,
+    logs_dir: Path = LOGS_DIR,
+) -> Path:
+    """將觸發的訊號逐筆追加寫入 logs/signals_YYYYMMDD.csv（UTF-8 with BOM 便於 Excel 開啟）。"""
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    dt = now_dt or datetime.now(TZ_TAIPEI)
+    csv_path = logs_dir / f"signals_{dt.strftime('%Y%m%d')}.csv"
+    file_exists = csv_path.exists() and csv_path.stat().st_size > 0
+
+    with csv_path.open("a", newline="", encoding="utf-8-sig") as fp:
+        writer = csv.writer(fp)
+        if not file_exists:
+            writer.writerow(CSV_HEADERS)
+
+        logged_at = dt.strftime("%Y-%m-%d %H:%M:%S")
+        for ev in events:
+            writer.writerow(
+                [
+                    logged_at,
+                    ev.bar_time,
+                    ev.bar_timestamp,
+                    ev.symbol,
+                    ev.name,
+                    ev.direction,
+                    ev.signal_type,
+                    f"{ev.close:.2f}",
+                    f"{ev.chg_pct:+.2f}",
+                    f"{ev.vwap:.3f}",
+                    f"{ev.vol_ratio:.2f}",
+                    f"{ev.gap_pct:+.2f}",
+                    str(ev.gap_filter_active),
+                    str(line_sent),
+                ]
+            )
+    return csv_path
+
+
+def parse_candles_with_vwap(raw_data: List[Any]) -> List[Candle]:
+    """
+    將富邦 5 分 K 資料轉換為 Candle 物件，並透過 strategy_core.compute_vwap_and_bands
+    同步計算官方累計 VWAP 與 ±1σ / +2σ 標準差通道。
+    """
+    candles: List[Candle] = []
+    for raw_item in raw_data:
+        item = as_dict(raw_item)
+        o = float(item.get("open") or 0)
+        h = float(item.get("high") or 0)
+        l = float(item.get("low") or 0)
+        c = float(item.get("close") or 0)
+        v = float(item.get("volume") or 0)
+        official_avg = float(item.get("average") or 0)
+        ts = str(item.get("date") or item.get("timestamp") or "")
+        if c <= 0:
+            continue
+        candles.append(
+            Candle(
+                timestamp=ts,
+                open=o,
+                high=h,
+                low=l,
+                close=c,
+                volume=v,
+                average=official_avg,
+            )
+        )
+    return compute_vwap_and_bands(candles)
+
+
+def select_completed_candles(candles: List[Candle], now_dt: datetime) -> List[Candle]:
+    """
+    若最後一根 K 棒屬於目前尚未收定的 5 分鐘區間，剔除該未完成 K 棒，
+    回傳截至最新「剛收定」之 5 分 K 序列。
+    """
+    curr_slot_hhmm = f"{now_dt.hour:02d}:{(now_dt.minute // 5) * 5:02d}"
+    if len(candles) >= 2 and extract_hhmm(candles[-1].timestamp) == curr_slot_hhmm:
+        return candles[:-1]
+    return candles
+
+
+def evaluate_signals(
+    symbol: str,
+    name: str,
+    quote: dict,
+    candles: List[Candle],
+    *,
+    a_only: bool = False,
+    rvol: Optional[float] = None,
+    upper2_already_notified: bool = False,
+    lower2_already_notified: bool = False,
+    active_short: Optional[ActiveShortPosition] = None,
+    short_already_traded_today: bool = False,
+    manual_positions: Optional[List[ManualPosition]] = None,
+    notified_manual_keys: Optional[Set[Tuple[str, str, float]]] = None,
+    logger: Optional[logging.Logger] = None,
+) -> Tuple[Optional[str], List[SignalEvent]]:
+    """
+    依最新一根「已收定」的 5 分 K 與 VWAP ±1σ/±2σ 通道判斷：
+      - positions.txt 真實成交多／空部位之停利／停損出場訊號（最高優先）
+      - 多空開倉訊號（起漲／做空先賣）
+      - 系統追蹤空單之「買進回補（停利／停損）」出場訊號
+      - 轉弱／警戒／±2σ 通道警訊
+    呼叫共用核心 strategy_core，確保與回測程式 100% 同步。
+    """
+    if len(candles) < 5:
+        return None, []
+
+    ref_price = float(quote.get("referencePrice") or quote.get("previousClose") or 0)
+    open_price = float(quote.get("openPrice") or candles[0].open)
+    official_vwap = float(quote.get("avgPrice") or candles[-1].vwap)
+    early_high = max(b.high for b in candles[:4])
+
+    curr = candles[-1]
+    prev = candles[-2]
+    bar_time = curr.time or extract_hhmm(curr.timestamp)
+    chg_pct = ((curr.close - ref_price) / ref_price * 100.0) if ref_price > 0 else 0.0
+    gap_pct = ((open_price - ref_price) / ref_price * 100.0) if ref_price > 0 else 0.0
+    rvol_tag = format_rvol_tag(rvol)
+    rvol_line = f"\n量能參考：{rvol_tag}" if rvol_tag else ""
+
+    # 1. 先檢查使用者在 positions.txt 填寫的真實成交部位（最高優先，依真實成本價判定）
+    seen_manual = notified_manual_keys if notified_manual_keys is not None else set()
+    sym_manual_positions = [p for p in (manual_positions or []) if p.symbol == symbol]
+    manual_exits: List[Tuple[ManualPosition, Any]] = []
+    has_manual_short = any(p.side == "SHORT" for p in sym_manual_positions)
+    for mp in sym_manual_positions:
+        if mp.key() in seen_manual:
+            continue
+        if mp.side == "LONG":
+            dec = evaluate_long_exit(curr, entry_price=mp.entry_price, vwap_ref=official_vwap)
+        else:
+            dec = evaluate_short_exit(curr, entry_price=mp.entry_price, vwap_ref=official_vwap)
+        if dec is not None:
+            manual_exits.append((mp, dec))
+
+    # 2. 若未手動填寫該檔空單，才檢查系統自動追蹤的今日當沖空單
+    short_exit = None
+    if not has_manual_short and active_short is not None and curr.timestamp != active_short.entry_timestamp:
+        short_exit = evaluate_short_exit(
+            curr,
+            entry_price=active_short.entry_price,
+            vwap_ref=official_vwap,
+        )
+
+    has_any_long_exit = any(mp.side == "LONG" for mp, _ in manual_exits)
+    has_any_short_exit = (short_exit is not None) or any(mp.side == "SHORT" for mp, _ in manual_exits)
+
+    params = StrategyParams(
+        a_grade_only=a_only,
+        cap_b_grade_at_upper1=True,
+        floor_short_at_lower2=True,
+        enable_breakdown_short=False,
+        enable_upper2_alert=(not upper2_already_notified) and (not has_any_long_exit),
+        enable_lower2_alert=(not lower2_already_notified) and (not has_any_short_exit),
+    )
+    raw_signals, skip_note = evaluate_bar_signals(
+        candles,
+        len(candles) - 1,
+        ref_price=ref_price,
+        open_price=open_price,
+        early_high=early_high,
+        params=params,
+        is_monitor_mode=True,
+    )
+    if skip_note and logger is not None:
+        logger.info("  - %s (%s): %s", symbol, name, skip_note)
+
+    if not raw_signals and short_exit is None and not manual_exits:
+        return None, []
+
+    header = f"[{bar_time}] {name}（{symbol}）"
+    if raw_signals and raw_signals[0].gap_filter_active:
+        header += f"\n（註：開盤跳空 {raw_signals[0].gap_pct:+.1f}% 且早盤反覆破均價線，已自動關閉做多提醒）"
+
+    events: List[SignalEvent] = []
+    est_tp_price = round_up_tw_tick(curr.close * 1.01)
+    est_short_tp_price = round_down_tw_tick(curr.close * 0.99)
+    u2_tp_txt = f"／+2σ {curr.upper_2:.2f}" if curr.upper_2 > 0 else ""
+    l2_tp_txt = f"／-2σ {curr.lower_2:.2f}" if curr.lower_2 > 0 else ""
+
+    # 計算當前 K 棒量比（供持倉出場事件使用）
+    if len(candles) >= 5 and any(b.volume > 0 for b in candles):
+        avg3_v = sum(c.volume for c in candles[-4:-1]) / 3.0
+        curr_vol_ratio = (curr.volume / avg3_v) if avg3_v > 0 else 1.0
+    else:
+        curr_vol_ratio = 1.0
+
+    # --- A. 最高優先：使用者真實部位（positions.txt）出場通知 ---
+    for mp, dec in manual_exits:
+        if mp.side == "LONG":
+            est_gross_twd = (curr.close - mp.entry_price) * mp.lots * 1000.0
+            dir_code = "LONG_EXIT"
+            side_zh = "多單"
+            action_zh = "賣出平倉"
+            band_ref = f"VWAP {official_vwap:.2f} / +2σ {curr.upper_2:.2f}"
+        else:
+            est_gross_twd = (mp.entry_price - curr.close) * mp.lots * 1000.0
+            dir_code = "SHORT_COVER"
+            side_zh = "空單"
+            action_zh = "買進回補"
+            band_ref = f"VWAP {official_vwap:.2f} / -2σ {curr.lower_2:.2f}"
+
+        icon = "💰" if dec.action == "TAKE_PROFIT" else "🛑"
+        stage_zh = "停利出場" if dec.action == "TAKE_PROFIT" else "停損出場"
+        manual_body = (
+            f"{icon}【真實部位｜{side_zh}{action_zh}（{stage_zh}）】\n"
+            f"觸發原因：{dec.signal_type}\n"
+            f"你的成本 {mp.entry_price:.2f}（{mp.lots} 張） → 現價 {curr.close:.2f}（預估毛損益 {est_gross_twd:+,.0f} 元 / {dec.pnl_pct:+.2f}%）\n"
+            f"操作提醒：請於券商介面手動執行「{action_zh}」（{band_ref}）；平倉後請將此行從 positions.txt 移除或加 #{rvol_line}"
+        )
+        events.append(
+            SignalEvent(
+                bar_time=bar_time,
+                bar_timestamp=curr.timestamp,
+                symbol=symbol,
+                name=name,
+                direction=dir_code,
+                signal_type=f"真實部位｜{dec.signal_type}",
+                close=curr.close,
+                chg_pct=chg_pct,
+                vwap=official_vwap,
+                vol_ratio=curr_vol_ratio,
+                gap_pct=gap_pct,
+                gap_filter_active=False,
+                message=f"{header}\n{manual_body}",
+            )
+        )
+
+    # --- B. 系統自動追蹤空單之買進回補（停利／停損）訊號 ---
+    if short_exit is not None and active_short is not None:
+        if short_exit.action == "TAKE_PROFIT":
+            cover_body = (
+                f"💰【空單買進回補｜停利出場】\n"
+                f"觸發原因：{short_exit.signal_type}\n"
+                f"原放空參考價 {active_short.entry_price:.2f}（{active_short.entry_time}） → 現價 {curr.close:.2f}（預估毛獲利 {short_exit.pnl_pct:+.2f}%）\n"
+                f"操作提醒：建議於券商下單介面執行「買進回補」落袋為安（VWAP {official_vwap:.2f} / -2σ {curr.lower_2:.2f}）{rvol_line}"
+            )
+        else:
+            cover_body = (
+                f"🛑【空單買進回補｜停損出場】\n"
+                f"觸發原因：{short_exit.signal_type}\n"
+                f"原放空參考價 {active_short.entry_price:.2f}（{active_short.entry_time}） → 現價 {curr.close:.2f}（預估毛損益 {short_exit.pnl_pct:+.2f}%）\n"
+                f"操作提醒：空方慣性已破（VWAP {official_vwap:.2f}），建議依紀律立即「買進回補」停損，勿凹單攤平{rvol_line}"
+            )
+        events.append(
+            SignalEvent(
+                bar_time=bar_time,
+                bar_timestamp=curr.timestamp,
+                symbol=symbol,
+                name=name,
+                direction="SHORT_COVER",
+                signal_type=short_exit.signal_type,
+                close=curr.close,
+                chg_pct=chg_pct,
+                vwap=official_vwap,
+                vol_ratio=curr_vol_ratio,
+                gap_pct=gap_pct,
+                gap_filter_active=False,
+                message=f"{header}\n{cover_body}",
+            )
+        )
+
+    for rs in raw_signals:
+        # 已有追蹤中空單（或本根剛觸發空單買進回補）時，不同步重複發送新做空開倉訊號以免指令矛盾
+        if rs.direction == "SHORT" and (active_short is not None or has_any_short_exit or has_manual_short):
+            continue
+        if rs.signal_type == "A級｜出量突破早盤高點":
+            body_text = (
+                f"🚀【A級起漲｜出量突破早盤高點】\n"
+                f"收盤 {curr.close:.2f}（{chg_pct:+.2f}%）突破早盤高 {early_high:.2f}，量比 {rs.vol_ratio:.1f}x｜振幅 {rs.dyn_range_pct:.1f}%\n"
+                f"停利預估價：{est_tp_price:.2f}（+1.0%{u2_tp_txt}）｜防守停損：VWAP {official_vwap:.2f} 或本根低點 {curr.low:.2f}\n"
+                f"部位參考：單批固定部位（勿追高加碼，每檔每日限 1 筆，未破 VWAP 可抱至 +2σ 或 13:15）{rvol_line}"
+            )
+        elif rs.signal_type == "B級｜回踩均價線轉強":
+            u1_txt = f"｜+1σ {curr.upper_1:.2f}" if curr.upper_1 > 0 else ""
+            body_text = (
+                f"📈【B級起漲｜回踩均價線轉強】\n"
+                f"收盤 {curr.close:.2f}（{chg_pct:+.2f}%）站穩 VWAP {official_vwap:.2f}{u1_txt}，量比 {rs.vol_ratio:.1f}x｜振幅 {rs.dyn_range_pct:.1f}%\n"
+                f"停利預估價：{est_tp_price:.2f}（+1.0%{u2_tp_txt}）｜防守停損：VWAP {official_vwap:.2f} 或前低 {prev.low:.2f}\n"
+                f"部位參考：僅建議第一批試單，勿追高加碼（未破 VWAP 可抱至 +2σ 或 13:15）{rvol_line}"
+            )
+        elif rs.signal_type == "帶量跌破均價線":
+            body_text = (
+                f"🔻【起跌警訊｜帶量跌破均價線】\n"
+                f"收盤 {curr.close:.2f}（{chg_pct:+.2f}%）跌破 VWAP {official_vwap:.2f}，量比 {rs.vol_ratio:.1f}x\n"
+                f"操作提醒：多單照紀律停損，勿向下攤平{rvol_line}"
+            )
+        elif rs.signal_type == "反彈不過均價線續殺":
+            in_short_entry_window = (not bar_time) or (bar_time <= params.short_end_hhmm)
+            if in_short_entry_window:
+                repeat_note = "\n（註：本檔今日已發過做空訊號，依紀律建議每檔每日限做 1 筆）" if short_already_traded_today else ""
+                body_text = (
+                    f"🔻【做空訊號（先賣）｜反彈不過均價線續殺】\n"
+                    f"放空參考價 {curr.close:.2f}（{chg_pct:+.2f}%）受壓於 VWAP {official_vwap:.2f} 下方，跌破前低 {prev.low:.2f}｜振幅 {rs.dyn_range_pct:.1f}%\n"
+                    f"空單停利參考：{est_short_tp_price:.2f}（-1.0%{l2_tp_txt}）｜停損回補：站回 VWAP {official_vwap:.2f} 或前高 {prev.high:.2f}\n"
+                    f"部位參考：單批固定部位（勿追空加碼，請確認券商可現股當沖先賣）；後續觸及停損／停利將自動推播「空單買進回補」{repeat_note}{rvol_line}"
+                )
+            else:
+                body_text = (
+                    f"⚠️【多單轉弱警訊｜反彈不過均價線（{params.short_end_hhmm} 後不新開空單）】\n"
+                    f"收盤 {curr.close:.2f}（{chg_pct:+.2f}%）受壓於 VWAP {official_vwap:.2f} 下方，跌破前低 {prev.low:.2f}\n"
+                    f"操作提醒：持有多單請照紀律離場，尾盤時段不建議新開空單{rvol_line}"
+                )
+        elif rs.signal_type == "高檔爆量長上影線":
+            body_text = (
+                f"⚡【多單警戒｜高檔爆量長上影線（非放空進場點，僅供多單鎖利）】\n"
+                f"高點 {curr.high:.2f} 壓回至 {curr.close:.2f}，量比 {rs.vol_ratio:.1f}x\n"
+                f"操作提醒：持有多單留意獲利了結，跌破本根低點 {curr.low:.2f} 易反轉{rvol_line}"
+            )
+        elif rs.signal_type == "低檔爆量長下影線":
+            body_text = (
+                f"⚡【空單警戒｜低檔爆量長下影線（非做多買點，僅供空單鎖利）】\n"
+                f"低點 {curr.low:.2f} 拉回至 {curr.close:.2f}，量比 {rs.vol_ratio:.1f}x\n"
+                f"操作提醒：下方買盤承接強，持有空單留意「買進回補」鎖利（此非正式做多進場訊號），突破本根高點 {curr.high:.2f} 易反彈{rvol_line}"
+            )
+        elif rs.signal_type == "+2σ過熱帶｜分批停利參考":
+            body_text = (
+                f"🎯【+2σ 過熱帶｜分批停利參考】\n"
+                f"收盤 {curr.close:.2f}（{chg_pct:+.2f}%）已達均價線上方 2 倍標準差（VWAP {official_vwap:.2f} / +2σ {curr.upper_2:.2f}）\n"
+                f"操作提醒：禁止追多，持有部位可評估分批落袋{rvol_line}"
+            )
+        elif rs.signal_type == "-2σ過冷帶｜空單分批停利參考":
+            body_text = (
+                f"🎯【-2σ 過冷帶｜空單分批停利參考】\n"
+                f"收盤 {curr.close:.2f}（{chg_pct:+.2f}%）已達均價線下方 2 倍標準差（VWAP {official_vwap:.2f} / -2σ {curr.lower_2:.2f}）\n"
+                f"操作提醒：禁止追空，持有空單可評估「買進回補」落袋{rvol_line}"
+            )
+        else:
+            body_text = f"【{rs.signal_type}】收盤 {curr.close:.2f} / VWAP {official_vwap:.2f}"
+
+        events.append(
+            SignalEvent(
+                bar_time=bar_time,
+                bar_timestamp=curr.timestamp,
+                symbol=symbol,
+                name=name,
+                direction=rs.direction,
+                signal_type=rs.signal_type,
+                close=curr.close,
+                chg_pct=chg_pct,
+                vwap=official_vwap,
+                vol_ratio=rs.vol_ratio,
+                gap_pct=rs.gap_pct,
+                gap_filter_active=rs.gap_filter_active,
+                message=f"{header}\n{body_text}",
+            )
+        )
+
+    return curr.timestamp, events
+
+
+def call_with_retry(
+    func: Callable[[], T],
+    *,
+    action_label: str,
+    reconnect_fn: Optional[Callable[[], None]] = None,
+    max_retries: int = 3,
+    base_delay: float = 2.0,
+    logger: Optional[logging.Logger] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> T:
+    """
+    針對富邦行情 API 呼叫提供 429 限速 / 5xx / 連線異常的指數退避重試，
+    並於 401/403 認證失效或連續連線錯誤時自動觸發重連。
+    """
+    log = logger or logging.getLogger("fubon_vwap_monitor")
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(max_retries + 1):
+        try:
+            return func()
+        except Exception as exc:
+            last_exc = exc
+            status_code = getattr(exc, "status_code", None)
+
+            if status_code in (401, 403):
+                log.warning(
+                    "[%s] 認證或權杖失效（HTTP %s），嘗試重新登入（第 %d/%d 次）",
+                    action_label,
+                    status_code,
+                    attempt + 1,
+                    max_retries + 1,
+                )
+                if reconnect_fn and attempt < max_retries:
+                    reconnect_fn()
+                    sleep_fn(1.0)
+                    continue
+                raise
+
+            if status_code == 429 or (isinstance(status_code, int) and status_code >= 500):
+                if attempt >= max_retries:
+                    raise
+                delay = base_delay * (2 ** attempt)
+                log.warning(
+                    "[%s] API 回傳 HTTP %s，%.1f 秒後重試（第 %d/%d 次）",
+                    action_label,
+                    status_code,
+                    delay,
+                    attempt + 1,
+                    max_retries,
+                )
+                sleep_fn(delay)
+                continue
+
+            if isinstance(status_code, int) and 400 <= status_code < 500:
+                # 400 / 404 等請求錯誤不重試
+                raise
+
+            # 其他網路／連線例外
+            if attempt >= max_retries:
+                raise
+            delay = base_delay * (2 ** attempt)
+            log.warning(
+                "[%s] 連線或執行例外：%s，%.1f 秒後重試（第 %d/%d 次）",
+                action_label,
+                exc,
+                delay,
+                attempt + 1,
+                max_retries,
+            )
+            if reconnect_fn and attempt >= 1:
+                try:
+                    reconnect_fn()
+                except Exception as recon_err:
+                    log.error("[%s] 自動重連失敗：%s", action_label, recon_err)
+            sleep_fn(delay)
+
+    assert last_exc is not None
+    raise last_exc
+
+
+class FubonMarketSession:
+    """管理富邦新一代 API 行情連線與斷線重連（嚴格僅限行情查詢，不啟用下單）。"""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        self.logger = logger
+        self.fubon_id = get_env_required("FUBON_ID")
+        self.fubon_pw = get_env_required("FUBON_PASSWORD")
+        self.cert_path = get_env_required("FUBON_CERT_PATH")
+        self.cert_pw = get_env_required("FUBON_CERT_PASSWORD")
+        self.sdk: Any = None
+        self.rest_stock: Any = None
+
+    def connect(self) -> None:
+        from fubon_neo.sdk import FubonSDK
+
+        if not Path(self.cert_path).exists():
+            raise FileNotFoundError(f"找不到富邦憑證檔案：{self.cert_path}")
+
+        self.logger.info("正在登入富邦新一代 API（僅初始化行情模組）...")
+        sdk = None
+        for attempt in range(3):
+            try:
+                sdk = FubonSDK()
+                break
+            except Exception as exc:
+                if "IO error" in str(exc) and attempt < 2:
+                    self.logger.warning("富邦伺服器連線初始化瞬斷（%s），2 秒後重試（第 %d/2 次）...", exc, attempt + 1)
+                    time.sleep(2.0)
+                    continue
+                raise
+        assert sdk is not None
+        login_res = sdk.login(self.fubon_id, self.fubon_pw, self.cert_path, self.cert_pw)
+        if not getattr(login_res, "is_success", False):
+            raise RuntimeError(f"富邦 API 登入失敗：{login_res}")
+
+        for attempt in range(3):
+            try:
+                sdk.init_realtime()
+                break
+            except Exception as exc:
+                err_s = str(exc)
+                if ("Dns Failed" in err_s or "IO error" in err_s or "11001" in err_s) and attempt < 2:
+                    self.logger.warning("富邦行情授權初始化瞬斷（%s），2 秒後重試（第 %d/2 次）...", exc, attempt + 1)
+                    time.sleep(2.0)
+                    continue
+                raise
+        self.sdk = sdk
+        self.rest_stock = sdk.marketdata.rest_client.stock
+        self.logger.info("富邦行情連線初始化完成。")
+
+    def reconnect(self) -> None:
+        self.logger.warning("正在重新建立富邦 API 行情連線...")
+        self.logout()
+        self.connect()
+
+    def logout(self) -> None:
+        if self.sdk is not None:
+            try:
+                self.sdk.logout()
+            except Exception:
+                pass
+            try:
+                if hasattr(self.sdk, "shutdown"):
+                    self.sdk.shutdown()
+            except Exception:
+                pass
+            finally:
+                self.sdk = None
+                self.rest_stock = None
+
+    def fetch_quote(self, symbol: str) -> dict:
+        raw = call_with_retry(
+            lambda: self.rest_stock.intraday.quote(symbol=symbol),
+            action_label=f"quote:{symbol}",
+            reconnect_fn=self.reconnect,
+            logger=self.logger,
+        )
+        return as_dict(raw)
+
+    def fetch_candles(self, symbol: str) -> dict:
+        raw = call_with_retry(
+            lambda: self.rest_stock.intraday.candles(symbol=symbol, timeframe="5", sort="asc"),
+            action_label=f"candles:{symbol}",
+            reconnect_fn=self.reconnect,
+            logger=self.logger,
+        )
+        return as_dict(raw)
+
+
+def dump_raw_payload(symbol: str, quote: dict, candles_resp: dict, logger: logging.Logger) -> None:
+    """印出富邦 API 實際回傳結構，供 Phase 1 欄位驗證使用。"""
+    raw_bars = candles_resp.get("data", []) if isinstance(candles_resp, dict) else []
+    sample_bars = raw_bars[:2] + (["..."] if len(raw_bars) > 4 else []) + raw_bars[-2:] if raw_bars else []
+    summary = {
+        "symbol": symbol,
+        "quote_keys": sorted(quote.keys()),
+        "quote_key_fields": {
+            k: quote.get(k)
+            for k in (
+                "symbol",
+                "name",
+                "referencePrice",
+                "previousClose",
+                "openPrice",
+                "highPrice",
+                "lowPrice",
+                "closePrice",
+                "avgPrice",
+                "lastUpdated",
+            )
+            if k in quote
+        },
+        "candles_top_keys": sorted(candles_resp.keys()),
+        "candles_count": len(raw_bars),
+        "candles_sample": sample_bars,
+    }
+    logger.info("[RAW DUMP] %s\n%s", symbol, json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+
+
+def check_watchlist_once(
+    session: FubonMarketSession,
+    watchlist: List[str],
+    line_token: str,
+    line_user_id: str,
+    last_notified: Dict[str, str],
+    stats: Dict[str, int],
+    *,
+    dry_run: bool = False,
+    dump_raw: bool = False,
+    win_notify: bool = True,
+    telegram_notify: bool = True,
+    a_only: bool = False,
+    rvol_baseline: Optional[Dict[str, Dict[str, float]]] = None,
+    upper2_notified: Optional[Set[str]] = None,
+    lower2_notified: Optional[Set[str]] = None,
+    active_shorts: Optional[Dict[str, ActiveShortPosition]] = None,
+    short_traded_today: Optional[Set[str]] = None,
+    manual_positions: Optional[List[ManualPosition]] = None,
+    notified_manual_keys: Optional[Set[Tuple[str, str, float]]] = None,
+    logger: logging.Logger,
+) -> Tuple[int, int]:
+    """
+    檢查清單內（與 positions.txt 真實部位內）所有標的之最新 5 分 K，觸發訊號即推播並寫入 CSV。
+    同時追蹤 positions.txt 真實成交成本與系統空單，於達停利／停損條件時自動推播出場通知。
+    回傳：(成功查詢標的數, 失敗標的數)
+    """
+    manual_list = manual_positions or []
+    symbols_to_check = list(dict.fromkeys(list(watchlist) + [p.symbol for p in manual_list]))
+    logger.info("開始檢查 %d 檔標的：%s", len(symbols_to_check), ", ".join(symbols_to_check))
+    success_count = 0
+    error_count = 0
+    u2_seen = upper2_notified if upper2_notified is not None else set()
+    l2_seen = lower2_notified if lower2_notified is not None else set()
+    shorts_map = active_shorts if active_shorts is not None else {}
+    shorts_done = short_traded_today if short_traded_today is not None else set()
+    manual_seen = notified_manual_keys if notified_manual_keys is not None else set()
+    rvol_map = rvol_baseline or {}
+
+    for symbol in symbols_to_check:
+        try:
+            quote = session.fetch_quote(symbol)
+            candles_resp = session.fetch_candles(symbol)
+
+            if dump_raw:
+                dump_raw_payload(symbol, quote, candles_resp, logger)
+
+            raw_bars = candles_resp.get("data", []) if isinstance(candles_resp, dict) else []
+            candles = parse_candles_with_vwap(raw_bars)
+            now_dt = datetime.now(TZ_TAIPEI)
+            completed_candles = select_completed_candles(candles, now_dt)
+
+            cum_vol = sum(b.volume for b in completed_candles)
+            latest_hhmm = (completed_candles[-1].time or extract_hhmm(completed_candles[-1].timestamp)) if completed_candles else now_dt.strftime("%H:%M")
+            rvol_val = calc_rvol(symbol, latest_hhmm, cum_vol, rvol_map)
+
+            name = str(quote.get("name") or symbol)
+            sig_ts, events = evaluate_signals(
+                symbol,
+                name,
+                quote,
+                completed_candles,
+                a_only=a_only,
+                rvol=rvol_val,
+                upper2_already_notified=(symbol in u2_seen),
+                lower2_already_notified=(symbol in l2_seen),
+                active_short=shorts_map.get(symbol),
+                short_already_traded_today=(symbol in shorts_done),
+                manual_positions=manual_list,
+                notified_manual_keys=manual_seen,
+                logger=logger,
+            )
+            success_count += 1
+
+            has_manual_exit_ev = any(ev.signal_type.startswith("真實部位｜") for ev in events)
+            if sig_ts and events and (last_notified.get(symbol) != sig_ts or has_manual_exit_ev):
+                full_msg = "\n\n".join(ev.message for ev in events)
+                logger.info("-> 觸發 %d 筆訊號：\n%s", len(events), full_msg)
+
+                sent_line = send_line_message(
+                    full_msg,
+                    line_token,
+                    line_user_id,
+                    dry_run=dry_run,
+                    logger=logger,
+                )
+                sent_tg = (
+                    send_telegram_message(full_msg, dry_run=dry_run, logger=logger)
+                    if telegram_notify
+                    else False
+                )
+                sent = sent_line or sent_tg
+                if win_notify:
+                    first_ev = events[0]
+                    win_title = f"[{first_ev.bar_time}] {first_ev.name}（{first_ev.symbol}）｜{first_ev.signal_type}"
+                    if first_ev.direction == "LONG":
+                        tp_part = f"｜停利預估 {round_up_tw_tick(first_ev.close * 1.01):.2f}"
+                    elif first_ev.direction == "SHORT":
+                        tp_part = f"｜先賣停利 {round_down_tw_tick(first_ev.close * 0.99):.2f}"
+                    elif first_ev.direction == "SHORT_COVER":
+                        tp_part = "｜請執行買進回補"
+                    elif first_ev.direction == "LONG_EXIT":
+                        tp_part = "｜請執行賣出平倉"
+                    else:
+                        tp_part = ""
+                    rvol_part = f"｜RVOL {rvol_val:.2f}x" if rvol_val is not None else ""
+                    win_body = (
+                        f"收盤 {first_ev.close:.2f}（{first_ev.chg_pct:+.2f}%）{tp_part}｜"
+                        f"VWAP {first_ev.vwap:.2f}｜量比 {first_ev.vol_ratio:.1f}x{rvol_part}"
+                    )
+                    send_windows_notification(win_title, win_body, logger=logger)
+                csv_path = append_signals_to_csv(events, line_sent=sent, now_dt=now_dt)
+                logger.info("-> 已寫入複盤紀錄：%s", csv_path.name)
+
+                for ev in events:
+                    stats[ev.direction] = stats.get(ev.direction, 0) + 1
+                    if ev.signal_type.startswith("真實部位｜"):
+                        for mp in manual_list:
+                            if mp.symbol == symbol and (
+                                (mp.side == "LONG" and ev.direction == "LONG_EXIT")
+                                or (mp.side == "SHORT" and ev.direction == "SHORT_COVER")
+                            ):
+                                manual_seen.add(mp.key())
+                    if ev.signal_type == "+2σ過熱帶｜分批停利參考":
+                        u2_seen.add(symbol)
+                    elif ev.signal_type == "-2σ過冷帶｜空單分批停利參考":
+                        l2_seen.add(symbol)
+                    elif ev.direction == "SHORT_COVER":
+                        shorts_map.pop(symbol, None)
+                        if "-2σ" in ev.signal_type:
+                            l2_seen.add(symbol)
+                    elif ev.direction == "LONG_EXIT":
+                        if "+2σ" in ev.signal_type:
+                            u2_seen.add(symbol)
+                    elif (
+                        ev.direction == "SHORT"
+                        and ev.bar_time <= StrategyParams().short_end_hhmm
+                        and symbol not in shorts_done
+                        and symbol not in shorts_map
+                    ):
+                        shorts_map[symbol] = ActiveShortPosition(
+                            entry_time=ev.bar_time,
+                            entry_timestamp=ev.bar_timestamp,
+                            entry_price=ev.close,
+                            entry_vwap=ev.vwap,
+                        )
+                        shorts_done.add(symbol)
+
+                if sent or dry_run:
+                    last_notified[symbol] = sig_ts
+            else:
+                latest_bar = completed_candles[-1] if completed_candles else None
+                latest_p = latest_bar.close if latest_bar else 0.0
+                latest_v = latest_bar.vwap if latest_bar else 0.0
+                latest_u1 = latest_bar.upper_1 if latest_bar else 0.0
+                latest_u2 = latest_bar.upper_2 if latest_bar else 0.0
+                latest_l2 = latest_bar.lower_2 if latest_bar else 0.0
+                rvol_s = f" | RVOL {rvol_val:.2f}x" if rvol_val is not None else ""
+                bar_count = len(completed_candles)
+                logger.info(
+                    "  - %s (%s): 已收定 %d 根5分K | 收 %.2f / VWAP %.2f (+1σ %.2f / +2σ %.2f / -2σ %.2f)%s（無新訊號）",
+                    symbol,
+                    name,
+                    bar_count,
+                    latest_p,
+                    latest_v,
+                    latest_u1,
+                    latest_u2,
+                    latest_l2,
+                    rvol_s,
+                )
+
+        except Exception as exc:
+            error_count += 1
+            status_code = getattr(exc, "status_code", None)
+            if status_code is not None:
+                resp_text = getattr(exc, "response_text", str(exc))
+                logger.error("  [行情 API 錯誤] %s: HTTP %s %s", symbol, status_code, resp_text)
+            else:
+                logger.error("  [例外錯誤] %s: %s", symbol, exc)
+
+    return success_count, error_count
+
+
+def seconds_until_next_5min_close(now: datetime, buffer_seconds: int = 5) -> float:
+    """計算距離下一個 5 分鐘整點＋buffer_seconds 秒還剩幾秒。"""
+    next_min = ((now.minute // 5) + 1) * 5
+    target = now.replace(second=0, microsecond=0) + timedelta(minutes=next_min - now.minute)
+    target = target + timedelta(seconds=buffer_seconds)
+    return max(1.0, (target - now).total_seconds())
+
+
+def resolve_watchlist(
+    *,
+    cli_watchlist: str,
+    watchlist_file: str,
+    env_watchlist: str,
+    today_str: str,
+    logger: logging.Logger,
+) -> Tuple[List[str], str]:
+    """
+    依優先順序決定靜態監控標的清單：
+      1. --watchlist 命令列參數
+      2. --watchlist-file 指定檔案（須為今日產出且非空，否則自動 fallback 回 .env）
+      3. .env 的 WATCHLIST
+    """
+    if cli_watchlist.strip():
+        syms = [s.strip() for s in cli_watchlist.split(",") if s.strip()]
+        return syms, "命令列 --watchlist"
+
+    if watchlist_file.strip():
+        from fubon_stock_screener import load_watchlist_file
+
+        loaded, status_msg = load_watchlist_file(Path(watchlist_file), expected_date=today_str)
+        logger.info("[清單檔案] %s", status_msg)
+        if loaded:
+            return loaded, f"清單檔案（{Path(watchlist_file).name}）"
+        logger.warning("[清單檔案] 未取得有效今日名單，將退回使用 .env 的 WATCHLIST。")
+
+    syms = [s.strip() for s in env_watchlist.split(",") if s.strip()]
+    return syms, ".env 預設 WATCHLIST"
+
+
+def sync_watchlist_if_updated(
+    current_watchlist: List[str],
+    watchlist_path: Path,
+    *,
+    today_str: str,
+    last_mtime_ns: Optional[int],
+    logger: logging.Logger,
+) -> Tuple[List[str], List[str], List[str], Optional[int]]:
+    """
+    盤中熱重載 watchlist.txt：
+    若檔案存在且修改時間有變動，重新讀取今日清單並去重；
+    若檔案暫時為空或非今日過期名單，安全保留原清單不中斷監控。
+    回傳：(最新清單, 新增代號列表, 移除代號列表, 最新 mtime_ns)
+    """
+    if not watchlist_path.exists():
+        return current_watchlist, [], [], last_mtime_ns
+
+    try:
+        mtime_ns = watchlist_path.stat().st_mtime_ns
+    except OSError:
+        return current_watchlist, [], [], last_mtime_ns
+
+    if last_mtime_ns is not None and mtime_ns == last_mtime_ns:
+        return current_watchlist, [], [], last_mtime_ns
+
+    from fubon_stock_screener import load_watchlist_file
+
+    loaded, status_msg = load_watchlist_file(watchlist_path, expected_date=today_str)
+    if not loaded:
+        logger.warning("[動態重載] 忽略無效或空白的 %s（%s），繼續沿用原本清單。", watchlist_path.name, status_msg)
+        return current_watchlist, [], [], mtime_ns
+
+    deduped = list(dict.fromkeys(loaded))
+    if deduped == current_watchlist:
+        return current_watchlist, [], [], mtime_ns
+
+    added = [s for s in deduped if s not in current_watchlist]
+    removed = [s for s in current_watchlist if s not in deduped]
+    logger.info(
+        "[動態更新清單] 偵測到 %s 變更｜新增：%s｜移除：%s｜目前監控（%d 檔）：%s",
+        watchlist_path.name,
+        ", ".join(added) or "無",
+        ", ".join(removed) or "無",
+        len(deduped),
+        ", ".join(deduped),
+    )
+    return deduped, added, removed, mtime_ns
+
+
+def run_auto_morning_screen(
+    session: FubonMarketSession,
+    *,
+    top_n: int,
+    min_early_vol: int,
+    min_avg_range_20d: float = 3.5,
+    watchlist_file: Path,
+    line_token: str,
+    line_user_id: str,
+    dry_run: bool,
+    dump_raw: bool,
+    screen_now: bool,
+    win_notify: bool = True,
+    telegram_notify: bool = True,
+    logger: logging.Logger,
+) -> List[str]:
+    """
+    串接 fubon_stock_screener 執行早盤自動選股（複用既有富邦行情連線，不重複登入）：
+      - 若目前時間早於 09:15 且未指定 --screen-now，自動等待至 09:15:05 確保早盤量能成形
+      - 執行證交所盤前初篩 + 20 日均振幅高波動濾網 + 富邦全市場快照複篩
+      - 寫入今日 watchlist.txt 並將選股報告推播至 LINE
+    """
+    from fubon_stock_screener import (
+        ScreenerConfig,
+        format_report,
+        run_intraday_screen,
+        run_premarket_screen,
+        save_watchlist_file,
+    )
+
+    cfg = ScreenerConfig(
+        top_n=top_n,
+        min_early_volume_lots=min_early_vol,
+        min_avg_range_20d_pct=min_avg_range_20d,
+    )
+    today_str = datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d")
+    premarket_pool = None
+    rvol_baseline: Dict[str, Dict[str, float]] = load_rvol_cache(today_str)
+    volatility_map: Dict[str, float] = load_volatility_cache(today_str)
+
+    # 若在 09:15 前啟動（例如 08:50 排程），利用盤前空檔預先完成盤前初篩、14 日 RVOL 與 20 日均振幅快取
+    if not screen_now and datetime.now(TZ_TAIPEI) < datetime.now(TZ_TAIPEI).replace(hour=9, minute=15, second=5, microsecond=0):
+        logger.info("利用盤前空檔預先執行盤前初篩、14 日 RVOL 與 20 日均振幅快取...")
+        premarket_pool = run_premarket_screen(cfg, dump_raw=dump_raw)
+        logger.info("盤前初篩完成：共 %d 檔符合 20~40 元、昨量 >= 2 萬張、非注意／處置股。", len(premarket_pool))
+        if premarket_pool:
+            pool_syms = [c.symbol for c in premarket_pool]
+            rvol_baseline = build_or_update_rvol_cache(
+                session.rest_stock,
+                pool_syms,
+                date_str=today_str,
+                logger=logger,
+            )
+            volatility_map = build_or_update_volatility_cache(
+                session.rest_stock,
+                pool_syms,
+                date_str=today_str,
+                logger=logger,
+            )
+            logger.info(
+                "盤前快取已備妥（RVOL %d 檔｜20日均振幅 %d 檔，門檻 >= %.1f%%）。",
+                len(rvol_baseline),
+                len(volatility_map),
+                min_avg_range_20d,
+            )
+
+        while True:
+            now_dt = datetime.now(TZ_TAIPEI)
+            target_dt = now_dt.replace(hour=9, minute=15, second=5, microsecond=0)
+            if now_dt >= target_dt:
+                break
+            remain = (target_dt - now_dt).total_seconds()
+            logger.info("尚未到達 09:15 早盤複篩時間，等待 %.0f 秒後自動篩選...", remain)
+            time.sleep(min(60.0, max(1.0, remain)))
+
+    logger.info(
+        "開始執行自動選股（證交所盤前初篩 + 20日均振 >= %.1f%% + 富邦早盤快照複篩，Top %d / 早盤量 >= %d 張）...",
+        min_avg_range_20d,
+        top_n,
+        min_early_vol,
+    )
+    if premarket_pool is None:
+        premarket_pool = run_premarket_screen(cfg, dump_raw=dump_raw)
+        logger.info("盤前初篩完成：共 %d 檔符合 20~40 元、昨量 >= 2 萬張、非注意／處置股。", len(premarket_pool))
+        if premarket_pool and min_avg_range_20d > 0:
+            volatility_map = build_or_update_volatility_cache(
+                session.rest_stock,
+                [c.symbol for c in premarket_pool],
+                date_str=today_str,
+                logger=logger,
+            )
+
+    final_list = call_with_retry(
+        lambda: run_intraday_screen(
+            premarket_pool,
+            cfg,
+            dump_raw=dump_raw,
+            rest_stock=session.rest_stock,
+            rvol_baseline=rvol_baseline,
+            volatility_map=volatility_map,
+        ),
+        action_label="auto_screen:snapshot",
+        reconnect_fn=session.reconnect,
+        logger=logger,
+    )
+    selected_symbols = [c.symbol for c in final_list[: cfg.top_n]]
+    report = format_report(final_list, "intraday", cfg.top_n)
+    logger.info("早盤即時複篩結果：\n%s", report)
+
+    saved_path = save_watchlist_file(selected_symbols, mode="intraday", path=watchlist_file)
+    logger.info("已寫入今日選股清單：%s -> %s", saved_path.name, ",".join(selected_symbols) or "（無符合標的）")
+
+    send_line_message(
+        report,
+        line_token,
+        line_user_id,
+        dry_run=dry_run,
+        logger=logger,
+    )
+    if telegram_notify:
+        send_telegram_message(report, dry_run=dry_run, logger=logger)
+    if win_notify:
+        if selected_symbols:
+            win_body = f"今日實戰觀察（{len(selected_symbols)} 檔）：{', '.join(selected_symbols)}"
+        else:
+            win_body = "目前無完全符合風控條件之標的，建議觀望。"
+        send_windows_notification("早盤即時複篩完成", win_body, logger=logger)
+    return selected_symbols
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="富邦 Neo API 盤中 5 分 K + VWAP 監控推播")
+    parser.add_argument("--once", action="store_true", help="僅執行單次檢查即結束")
+    parser.add_argument("--dump-raw", action="store_true", help="印出富邦 API 原始欄位結構供驗證")
+    parser.add_argument("--dry-run", action="store_true", help="不實際發送 LINE 推播（僅寫日誌與 CSV）")
+    parser.add_argument("--force-run", action="store_true", help="忽略週末／休市日檢查強制執行")
+    parser.add_argument("--watchlist", type=str, default="", help="臨時指定標的清單，以逗號分隔（覆蓋 .env）")
+    parser.add_argument("--watchlist-file", type=str, default="", help="從選股腳本產生的 watchlist.txt 載入今日清單")
+    parser.add_argument("--positions-file", type=str, default=str(DEFAULT_POSITIONS_PATH), help="真實成交部位追蹤檔（預設 positions.txt，支援盤中熱重載）")
+    parser.add_argument("--auto-screen", action="store_true", help="啟動後自動於 09:15 執行早盤選股，並以結果直接接續盤中監控")
+    parser.add_argument("--screen-now", action="store_true", help="搭配 --auto-screen，立即執行複篩不等到 09:15")
+    parser.add_argument("--screen-top", type=int, default=5, help="搭配 --auto-screen，自動選股取前 N 檔（預設 5）")
+    parser.add_argument("--screen-min-vol", type=int, default=3000, help="搭配 --auto-screen，早盤最低量門檻（張，預設 3000）")
+    parser.add_argument("--screen-min-range", type=float, default=3.5, help="搭配 --auto-screen，近 20 日平均日振幅下限 %%（預設 3.5，設 0 關閉）")
+    parser.add_argument("--fallback-env", action="store_true", help="搭配 --auto-screen，若早盤複篩為 0 檔時改監控 .env 預設清單")
+    parser.add_argument("--a-only", action="store_true", help="僅推播 A 級起漲訊號（30日實測勝率最高，仍保留起跌與轉弱警訊）")
+    parser.add_argument("--no-win-notify", action="store_true", help="停用 Windows 電腦桌面通知")
+    parser.add_argument("--no-telegram", action="store_true", help="停用 Telegram 推播通知")
+    parser.add_argument("--test-notify", action="store_true", help="立即發送一則 Windows 桌面測試通知即結束")
+    parser.add_argument("--test-telegram", action="store_true", help="立即發送一則 Telegram 測試通知即結束")
+    parser.add_argument("--scheduled", action="store_true", help="標記為 Windows 工作排程啟動（結束時不暫停等待按鍵）")
+    args = parser.parse_args()
+
+    now = datetime.now(TZ_TAIPEI)
+    logger = setup_logger(now)
+    if args.test_notify:
+        ok = send_windows_notification(
+            "台股當沖 VWAP 監控｜測試通知",
+            f"桌面通知運作正常（{now.strftime('%H:%M:%S')}），盤中將同步推播至 LINE／Telegram 與電腦右下角。",
+            blocking=True,
+            logger=logger,
+        )
+        logger.info("Windows 桌面通知測試：%s", "成功" if ok else "失敗")
+        return 0 if ok else 1
+
+    if args.test_telegram:
+        ok = send_telegram_message(
+            f"✅【Telegram 推播測試成功】\n"
+            f"時間：{now.strftime('%Y-%m-%d %H:%M:%S')} (台北時間)\n"
+            f"來源：fubon_vwap_monitor.py --test-telegram",
+            logger=logger,
+        )
+        logger.info("Telegram 推播測試：%s", "成功" if ok else "失敗（請確認 .env 的 TELEGRAM_BOT_TOKEN 與 TELEGRAM_CHAT_ID）")
+        return 0 if ok else 1
+
+    win_notify = not args.no_win_notify
+    telegram_notify = (not args.no_telegram) and is_telegram_notify_enabled()
+    if args.scheduled:
+        logger.info("本次由 Windows 工作排程自動啟動。")
+
+    extra_holidays = parse_date_set(os.getenv("EXTRA_HOLIDAYS", ""))
+    force_trading_days = parse_date_set(os.getenv("FORCE_TRADING_DAYS", ""))
+    trading_ok, day_reason = is_trading_day(now.date(), extra_holidays, force_trading_days)
+
+    if not trading_ok and not args.force_run:
+        if args.once:
+            logger.warning("今日 %s 為非交易日（%s），因使用 --once 模式仍繼續單次查詢。", now.strftime("%Y-%m-%d"), day_reason)
+        else:
+            logger.info("今日 %s 為非交易日（%s），自動結束不啟動盤中監控。", now.strftime("%Y-%m-%d"), day_reason)
+            return 0
+
+    line_token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    line_user_id = os.getenv("LINE_USER_ID", "").strip()
+    if not args.dry_run and not (line_token and line_user_id) and not telegram_notify:
+        raise RuntimeError(
+            "請至少在 .env 設定一組推播通道（LINE_CHANNEL_ACCESS_TOKEN + LINE_USER_ID 或 TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID）。"
+        )
+    active_channels = []
+    if line_token and line_user_id:
+        active_channels.append("LINE")
+    if telegram_notify:
+        active_channels.append("Telegram")
+    if win_notify:
+        active_channels.append("Windows桌面")
+    logger.info("已啟用推播通道：%s", " + ".join(active_channels) if active_channels else "僅日誌")
+
+    env_watchlist = os.getenv("WATCHLIST", "3481,2409,00631L")
+    today_str = now.strftime("%Y-%m-%d")
+    watchlist_path = Path(args.watchlist_file) if args.watchlist_file.strip() else (Path(__file__).resolve().parent / "watchlist.txt")
+    positions_path = Path(args.positions_file) if args.positions_file.strip() else DEFAULT_POSITIONS_PATH
+
+    session = FubonMarketSession(logger)
+    last_notified: Dict[str, str] = {}
+    stats: Dict[str, int] = {"LONG": 0, "LONG_EXIT": 0, "SHORT": 0, "SHORT_COVER": 0, "WARN": 0}
+
+    try:
+        session.connect()
+
+        if args.auto_screen and not args.watchlist.strip():
+            screened = run_auto_morning_screen(
+                session,
+                top_n=args.screen_top,
+                min_early_vol=args.screen_min_vol,
+                min_avg_range_20d=args.screen_min_range,
+                watchlist_file=watchlist_path,
+                line_token=line_token,
+                line_user_id=line_user_id,
+                dry_run=args.dry_run,
+                dump_raw=args.dump_raw,
+                screen_now=args.screen_now or args.once,
+                win_notify=win_notify,
+                telegram_notify=telegram_notify,
+                logger=logger,
+            )
+            if screened:
+                watchlist = screened
+                watchlist_source = "早盤自動複篩"
+            elif args.fallback_env:
+                watchlist = [s.strip() for s in env_watchlist.split(",") if s.strip()]
+                watchlist_source = ".env 預設 WATCHLIST（自動選股為 0 檔退回）"
+                logger.warning("早盤複篩無符合標的，依 --fallback-env 退回監控：%s", ", ".join(watchlist))
+            else:
+                logger.info("今日早盤複篩無符合風控條件之標的，依紀律觀望並結束本次監控（若仍要監控 .env 清單請加 --fallback-env）。")
+                return 0
+        else:
+            watchlist, watchlist_source = resolve_watchlist(
+                cli_watchlist=args.watchlist,
+                watchlist_file=args.watchlist_file,
+                env_watchlist=env_watchlist,
+                today_str=today_str,
+                logger=logger,
+            )
+
+        if not watchlist:
+            raise RuntimeError("WATCHLIST 為空，請至少設定一檔標的代號。")
+
+        logger.info("監控清單來源：%s -> %s", watchlist_source, ", ".join(watchlist))
+
+        # 載入初始真實成交部位（positions.txt）並一併補齊 RVOL 快取
+        manual_positions = load_positions_file(positions_path)
+        pos_mtime_ns: Optional[int] = positions_path.stat().st_mtime_ns if positions_path.exists() else None
+        notified_manual_keys: Set[Tuple[str, str, float]] = set()
+        if manual_positions:
+            pos_desc = ", ".join(
+                f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f}x{p.lots}張)"
+                for p in manual_positions
+            )
+            logger.info("已載入真實部位追蹤（%s）：%s", positions_path.name, pos_desc)
+
+        init_symbols = list(dict.fromkeys(list(watchlist) + [p.symbol for p in manual_positions]))
+        rvol_baseline = build_or_update_rvol_cache(
+            session.rest_stock,
+            init_symbols,
+            date_str=today_str,
+            logger=logger,
+        )
+        upper2_notified: Set[str] = set()
+        lower2_notified: Set[str] = set()
+        active_shorts: Dict[str, ActiveShortPosition] = {}
+        short_traded_today: Set[str] = set()
+
+        if args.once:
+            check_watchlist_once(
+                session,
+                watchlist,
+                line_token,
+                line_user_id,
+                last_notified,
+                stats,
+                dry_run=args.dry_run,
+                dump_raw=args.dump_raw,
+                win_notify=win_notify,
+                telegram_notify=telegram_notify,
+                a_only=args.a_only,
+                rvol_baseline=rvol_baseline,
+                upper2_notified=upper2_notified,
+                lower2_notified=lower2_notified,
+                active_shorts=active_shorts,
+                short_traded_today=short_traded_today,
+                manual_positions=manual_positions,
+                notified_manual_keys=notified_manual_keys,
+                logger=logger,
+            )
+            return 0
+
+        start_now = datetime.now(TZ_TAIPEI)
+        logger.info("富邦盤中監控已啟動（監控時段 09:20–13:25，按 Ctrl+C 結束）...")
+        start_msg = (
+            f"🟢【盤中監控已啟動】\n"
+            f"日期：{start_now.strftime('%Y-%m-%d')}（{start_now.strftime('%H:%M:%S')}）\n"
+            f"清單來源：{watchlist_source}\n"
+            f"監控標的：{', '.join(watchlist)}\n"
+            f"監控時段：09:20–13:25（每 5 分 K 收定檢查）\n"
+            f"安全模式：僅行情通知，無自動下單"
+        )
+        send_line_message(
+            start_msg,
+            line_token,
+            line_user_id,
+            dry_run=args.dry_run,
+            logger=logger,
+        )
+        if telegram_notify:
+            send_telegram_message(start_msg, dry_run=args.dry_run, logger=logger)
+        if win_notify:
+            send_windows_notification(
+                "盤中監控已啟動",
+                f"標的：{', '.join(watchlist)}（09:20–13:25，來源：{watchlist_source}）",
+                logger=logger,
+            )
+
+        # 若啟動時已過 13:20，視為今日已過提醒時點，避免盤中重啟時誤發
+        start_hhmm = start_now.hour * 100 + start_now.minute
+        time_stop_reminded = start_hhmm >= 1320
+        consecutive_full_failures = 0
+        # 只要不是命令列 --watchlist 鎖死名單，盤中自動監聽 watchlist.txt 變更（存檔即生效免重開）
+        enable_hot_reload = not bool(args.watchlist.strip())
+        wl_mtime_ns: Optional[int] = (
+            watchlist_path.stat().st_mtime_ns
+            if (enable_hot_reload and watchlist_path.exists())
+            else None
+        )
+        if enable_hot_reload:
+            logger.info("已啟用盤中熱重載：隨時編輯 %s 存檔，將於下一次 5 分鐘檢查自動生效。", watchlist_path.name)
+
+        while True:
+            now = datetime.now(TZ_TAIPEI)
+            hhmm = now.hour * 100 + now.minute
+
+            if hhmm < 920:
+                logger.info("尚未進入 09:20 進場觀察時段，等待中...")
+                time.sleep(min(60, seconds_until_next_5min_close(now)))
+                continue
+
+            if hhmm >= 1326:
+                total_signals = (
+                    stats["LONG"]
+                    + stats.get("LONG_EXIT", 0)
+                    + stats["SHORT"]
+                    + stats.get("SHORT_COVER", 0)
+                    + stats["WARN"]
+                )
+                csv_name = f"signals_{now.strftime('%Y%m%d')}.csv"
+                logger.info("已進入尾盤集合競價／收盤時段，自動結束今日監控。")
+                end_msg = (
+                    f"🏁【盤中監控已結束】\n"
+                    f"結束時間：{now.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    f"今日訊號統計：共 {total_signals} 筆"
+                    f"（起漲 {stats['LONG']}｜多單出場 {stats.get('LONG_EXIT', 0)}｜做空 {stats['SHORT']}｜空單回補 {stats.get('SHORT_COVER', 0)}｜警訊 {stats['WARN']}）\n"
+                    f"複盤紀錄：logs/{csv_name}"
+                )
+                send_line_message(
+                    end_msg,
+                    line_token,
+                    line_user_id,
+                    dry_run=args.dry_run,
+                    logger=logger,
+                )
+                if telegram_notify:
+                    send_telegram_message(end_msg, dry_run=args.dry_run, logger=logger)
+                if win_notify:
+                    send_windows_notification(
+                        "盤中監控已結束",
+                        f"今日訊號共 {total_signals} 筆（多 {stats['LONG']}｜空 {stats['SHORT']}｜出場 {stats.get('LONG_EXIT', 0) + stats.get('SHORT_COVER', 0)}｜警訊 {stats['WARN']}）",
+                        logger=logger,
+                    )
+                break
+
+            if hhmm >= 1315 and not time_stop_reminded:
+                open_lines = [
+                    f"  • {p.symbol}（真實{'多單' if p.side == 'LONG' else '空單'} @ {p.entry_price:.2f} × {p.lots} 張）"
+                    for p in manual_positions
+                    if p.key() not in notified_manual_keys
+                ]
+                manual_short_syms = {p.symbol for p in manual_positions if p.side == "SHORT"}
+                open_lines.extend(
+                    f"  • {sym}（{pos.entry_time} 系統空單參考 @ {pos.entry_price:.2f}）"
+                    for sym, pos in active_shorts.items()
+                    if sym not in manual_short_syms
+                )
+                open_remind_block = (
+                    "\n⚠️ 尚未平倉／回補之追蹤部位（請務必於收盤前處理，避免留倉或違約／借券費用）：\n"
+                    + "\n".join(open_lines)
+                    if open_lines
+                    else ""
+                )
+                remind_msg = (
+                    "⏰【13:15 尾盤平倉／空單回補提醒】\n"
+                    "即將進入尾盤集合競價，請依紀律將尚未達 ±2σ 停利的當沖多空部位全數平倉／買進回補，避免留倉風險。"
+                    + open_remind_block
+                )
+                send_line_message(
+                    remind_msg,
+                    line_token,
+                    line_user_id,
+                    dry_run=args.dry_run,
+                    logger=logger,
+                )
+                if telegram_notify:
+                    send_telegram_message(remind_msg, dry_run=args.dry_run, logger=logger)
+                if win_notify:
+                    open_syms = list(
+                        dict.fromkeys(
+                            [p.symbol for p in manual_positions if p.key() not in notified_manual_keys]
+                            + list(active_shorts.keys())
+                        )
+                    )
+                    win_1315_body = (
+                        f"尚未平倉部位：{', '.join(open_syms)}，請務必於收盤前處理！"
+                        if open_syms
+                        else "即將進入尾盤集合競價，請依紀律將當沖部位全數平倉。"
+                    )
+                    send_windows_notification(
+                        "13:15 尾盤平倉／空單回補提醒",
+                        win_1315_body,
+                        logger=logger,
+                    )
+                active_shorts.clear()
+                time_stop_reminded = True
+
+            # 熱重載 positions.txt（隨時填寫或移除真實成交價，下個 5 分鐘立即生效）
+            manual_positions, pos_changed, pos_mtime_ns = sync_positions_if_updated(
+                manual_positions,
+                positions_path,
+                last_mtime_ns=pos_mtime_ns,
+                logger=logger,
+            )
+            if pos_changed:
+                # 保留仍在檔案中之舊部位通知紀錄，新部位自動解除去重
+                active_keys = {p.key() for p in manual_positions}
+                notified_manual_keys.intersection_update(active_keys)
+                extra_pos_syms = [p.symbol for p in manual_positions if p.symbol not in rvol_baseline]
+                if extra_pos_syms:
+                    rvol_baseline = build_or_update_rvol_cache(
+                        session.rest_stock,
+                        extra_pos_syms,
+                        date_str=today_str,
+                        logger=logger,
+                    )
+                pos_lines = [
+                    f"  • {p.symbol}｜{'做多' if p.side == 'LONG' else '放空'} @ {p.entry_price:.2f}（{p.lots} 張）"
+                    for p in manual_positions
+                ]
+                pos_msg = (
+                    "📌【真實部位追蹤已更新】\n"
+                    + ("\n".join(pos_lines) if pos_lines else "目前無追蹤中部位（已全數清空）。")
+                )
+                send_line_message(pos_msg, line_token, line_user_id, dry_run=args.dry_run, logger=logger)
+                if telegram_notify:
+                    send_telegram_message(pos_msg, dry_run=args.dry_run, logger=logger)
+                if win_notify:
+                    send_windows_notification(
+                        "真實部位追蹤已更新",
+                        ", ".join(f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f})" for p in manual_positions) or "已清空部位",
+                        logger=logger,
+                    )
+
+            if enable_hot_reload:
+                watchlist, added_syms, removed_syms, wl_mtime_ns = sync_watchlist_if_updated(
+                    watchlist,
+                    watchlist_path,
+                    today_str=today_str,
+                    last_mtime_ns=wl_mtime_ns,
+                    logger=logger,
+                )
+                if added_syms:
+                    rvol_baseline = build_or_update_rvol_cache(
+                        session.rest_stock,
+                        added_syms,
+                        date_str=today_str,
+                        logger=logger,
+                    )
+                if added_syms or removed_syms:
+                    reload_msg = (
+                        f"🔄【盤中監控清單已即時更新】\n"
+                        f"新增：{', '.join(added_syms) or '無'}｜移除：{', '.join(removed_syms) or '無'}\n"
+                        f"目前監控（{len(watchlist)} 檔）：{', '.join(watchlist)}"
+                    )
+                    send_line_message(reload_msg, line_token, line_user_id, dry_run=args.dry_run, logger=logger)
+                    if telegram_notify:
+                        send_telegram_message(reload_msg, dry_run=args.dry_run, logger=logger)
+                    if win_notify:
+                        send_windows_notification(
+                            "盤中監控清單已即時更新",
+                            f"目前監控（{len(watchlist)} 檔）：{', '.join(watchlist)}",
+                            logger=logger,
+                        )
+
+            ok_cnt, err_cnt = check_watchlist_once(
+                session,
+                watchlist,
+                line_token,
+                line_user_id,
+                last_notified,
+                stats,
+                dry_run=args.dry_run,
+                dump_raw=args.dump_raw,
+                win_notify=win_notify,
+                telegram_notify=telegram_notify,
+                a_only=args.a_only,
+                rvol_baseline=rvol_baseline,
+                upper2_notified=upper2_notified,
+                lower2_notified=lower2_notified,
+                active_shorts=active_shorts,
+                short_traded_today=short_traded_today,
+                manual_positions=manual_positions,
+                notified_manual_keys=notified_manual_keys,
+                logger=logger,
+            )
+
+            if ok_cnt == 0 and err_cnt > 0:
+                consecutive_full_failures += 1
+                logger.warning("本輪查詢全數失敗（連續第 %d 次）。", consecutive_full_failures)
+                if consecutive_full_failures >= 2:
+                    try:
+                        session.reconnect()
+                        consecutive_full_failures = 0
+                    except Exception as recon_err:
+                        logger.error("自動重連富邦 API 失敗：%s", recon_err)
+            else:
+                consecutive_full_failures = 0
+
+            wait_sec = seconds_until_next_5min_close(datetime.now(TZ_TAIPEI), buffer_seconds=5)
+            time.sleep(wait_sec)
+
+    except KeyboardInterrupt:
+        logger.info("已手動停止監控。")
+    finally:
+        session.logout()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
