@@ -63,6 +63,7 @@ from strategy_core import (
     round_up_tw_tick,
 )
 from telegram_notify import is_telegram_notify_enabled, send_telegram_message
+import monitor_exit_bridge as exit_bridge
 from windows_notify import send_windows_notification
 
 TZ_TAIPEI = ZoneInfo("Asia/Taipei")
@@ -153,6 +154,8 @@ class ManualPosition:
     side: str               # "LONG" | "SHORT"
     entry_price: float
     lots: int = 1
+    entry_time: Optional[str] = None      # 選填：進場時間 HH:MM（給移動停損算進場後最高／最低價）
+    init_stop: Optional[float] = None     # 選填：初始停損價
 
     def key(self) -> Tuple[str, str, float]:
         return (self.symbol, self.side, round(self.entry_price, 4))
@@ -161,7 +164,8 @@ class ManualPosition:
 def load_positions_file(path: Path = DEFAULT_POSITIONS_PATH) -> List[ManualPosition]:
     """
     讀取真實成交部位追蹤檔（positions.txt）。
-    格式：代號,方向(LONG/SHORT/多/空),成交均價[,張數]
+    格式：代號,方向(LONG/SHORT/多/空),成交均價[,張數[,進場時間HH:MM[,初始停損價]]]
+    （後兩欄只有啟用 --exit-profile 時才會用到）
     忽略空白行、# 註解行與格式不完整行（絕不中斷盤中監控）。
     """
     if not path.exists():
@@ -211,7 +215,17 @@ def load_positions_file(path: Path = DEFAULT_POSITIONS_PATH) -> List[ManualPosit
                 lots = max(1, int(float(parts[3])))
             except ValueError:
                 lots = 1
-        positions.append(ManualPosition(symbol=sym, side=side, entry_price=entry_price, lots=lots))
+        entry_time: Optional[str] = None
+        if len(parts) >= 5 and len(parts[4]) >= 4 and ":" in parts[4]:
+            entry_time = parts[4].zfill(5)[:5]
+        init_stop: Optional[float] = None
+        if len(parts) >= 6:
+            try:
+                init_stop = float(parts[5]) if float(parts[5]) > 0 else None
+            except ValueError:
+                init_stop = None
+        positions.append(ManualPosition(symbol=sym, side=side, entry_price=entry_price, lots=lots,
+                                        entry_time=entry_time, init_stop=init_stop))
 
     return positions
 
@@ -511,11 +525,17 @@ def evaluate_signals(
     seen_manual = notified_manual_keys if notified_manual_keys is not None else set()
     sym_manual_positions = [p for p in (manual_positions or []) if p.symbol == symbol]
     manual_exits: List[Tuple[ManualPosition, Any]] = []
+    manual_infos: List[Tuple[ManualPosition, str]] = []
     has_manual_short = any(p.side == "SHORT" for p in sym_manual_positions)
     for mp in sym_manual_positions:
         if mp.key() in seen_manual:
             continue
-        if mp.side == "LONG":
+        if exit_bridge.ACTIVE_PROFILE != "legacy":
+            # 啟用 --exit-profile：改用與 exit_study.py 回測相同的 exit_rules 出場規則
+            dec, info = exit_bridge.evaluate_manual_exit(mp, candles, ref_price=ref_price, open_price=open_price)
+            if info:
+                manual_infos.append((mp, info))
+        elif mp.side == "LONG":
             dec = evaluate_long_exit(curr, entry_price=mp.entry_price, vwap_ref=official_vwap)
         else:
             dec = evaluate_short_exit(curr, entry_price=mp.entry_price, vwap_ref=official_vwap)
@@ -554,7 +574,7 @@ def evaluate_signals(
     if skip_note and logger is not None:
         logger.info("  - %s (%s): %s", symbol, name, skip_note)
 
-    if not raw_signals and short_exit is None and not manual_exits:
+    if not raw_signals and short_exit is None and not manual_exits and not manual_infos:
         return None, []
 
     header = f"[{bar_time}] {name}（{symbol}）"
@@ -612,6 +632,27 @@ def evaluate_signals(
                 gap_pct=gap_pct,
                 gap_filter_active=False,
                 message=f"{header}\n{manual_body}",
+            )
+        )
+
+    # --- A2. 啟用 --exit-profile 時的持倉提醒（初始停損、停損上移；非出場）---
+    for mp, info in manual_infos:
+        side_zh = "多單" if mp.side == "LONG" else "空單"
+        events.append(
+            SignalEvent(
+                bar_time=bar_time,
+                bar_timestamp=curr.timestamp,
+                symbol=symbol,
+                name=name,
+                direction="POSITION_INFO",
+                signal_type="持倉提醒｜出場規則",
+                close=curr.close,
+                chg_pct=chg_pct,
+                vwap=official_vwap,
+                vol_ratio=curr_vol_ratio,
+                gap_pct=gap_pct,
+                gap_filter_active=False,
+                message=f"{header}\n📌【持倉提醒｜{side_zh} 成本 {mp.entry_price:.2f}】\n{info}",
             )
         )
 
@@ -1360,10 +1401,20 @@ def main() -> int:
     parser.add_argument("--test-notify", action="store_true", help="立即發送一則 Windows 桌面測試通知即結束")
     parser.add_argument("--test-telegram", action="store_true", help="立即發送一則 Telegram 測試通知即結束")
     parser.add_argument("--scheduled", action="store_true", help="標記為 Windows 工作排程啟動（結束時不暫停等待按鍵）")
+    parser.add_argument("--exit-profile", type=str, default=os.getenv("EXIT_PROFILE", "legacy"),
+                        help="positions.txt 真實部位的出場規則（預設 legacy=原規則）；可選："
+                             + "、".join(exit_bridge.available_profiles()) + "。請先用 exit_study.py 回測驗證再啟用")
+    parser.add_argument("--cost-pct", type=float, default=float(os.getenv("EXIT_COST_PCT", "0.0024") or 0.0024),
+                        help="來回交易成本比例（保本停損會涵蓋它，預設 0.0024 ≈ 2.8 折手續費＋0.15%% 稅）")
     args = parser.parse_args()
 
     now = datetime.now(TZ_TAIPEI)
     logger = setup_logger(now)
+    active_exit = exit_bridge.configure(args.exit_profile, args.cost_pct)
+    if active_exit != (args.exit_profile or "legacy").strip():
+        logger.warning("[出場規則] 找不到「%s」，改用 legacy。可選：%s", args.exit_profile,
+                       "、".join(exit_bridge.available_profiles()))
+    logger.info("[出場規則] 真實部位出場：%s", exit_bridge.describe_active())
     if args.test_notify:
         ok = send_windows_notification(
             "台股當沖 VWAP 監控｜測試通知",

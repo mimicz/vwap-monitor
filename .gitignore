@@ -15,6 +15,10 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
+# 自動備份檔（backup-before-edit hook 產生）與封存資料
+*_AI*
+archive/
+
 # 執行紀錄與暫存資料
 logs/
 log/
