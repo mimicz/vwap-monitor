@@ -651,6 +651,26 @@ class TestV2StrategyAndRvol(unittest.TestCase):
         )
         self.assertEqual(ev_dup, [])
 
+    def test_line_notify_toggle(self):
+        import os
+        from fubon_vwap_monitor import is_line_notify_enabled
+
+        orig = os.environ.get("ENABLE_LINE_NOTIFY")
+        try:
+            os.environ.pop("ENABLE_LINE_NOTIFY", None)
+            self.assertTrue(is_line_notify_enabled())
+            os.environ["ENABLE_LINE_NOTIFY"] = "false"
+            self.assertFalse(is_line_notify_enabled())
+            os.environ["ENABLE_LINE_NOTIFY"] = "0"
+            self.assertFalse(is_line_notify_enabled())
+            os.environ["ENABLE_LINE_NOTIFY"] = "true"
+            self.assertTrue(is_line_notify_enabled())
+        finally:
+            if orig is None:
+                os.environ.pop("ENABLE_LINE_NOTIFY", None)
+            else:
+                os.environ["ENABLE_LINE_NOTIFY"] = orig
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -339,6 +339,12 @@ def as_dict(obj: Any) -> dict:
     return {}
 
 
+def is_line_notify_enabled() -> bool:
+    """檢查環境變數 ENABLE_LINE_NOTIFY（預設啟用 True）。"""
+    flag = os.getenv("ENABLE_LINE_NOTIFY", "true").strip().lower()
+    return flag not in ("0", "false", "no", "off")
+
+
 def send_line_message(
     text: str,
     token: str,
@@ -1397,6 +1403,7 @@ def main() -> int:
     parser.add_argument("--fallback-env", action="store_true", help="搭配 --auto-screen，若早盤複篩為 0 檔時改監控 .env 預設清單")
     parser.add_argument("--a-only", action="store_true", help="僅推播 A 級起漲訊號（30日實測勝率最高，仍保留起跌與轉弱警訊）")
     parser.add_argument("--no-win-notify", action="store_true", help="停用 Windows 電腦桌面通知")
+    parser.add_argument("--no-line", action="store_true", help="停用 LINE 推播通知")
     parser.add_argument("--no-telegram", action="store_true", help="停用 Telegram 推播通知")
     parser.add_argument("--test-notify", action="store_true", help="立即發送一則 Windows 桌面測試通知即結束")
     parser.add_argument("--test-telegram", action="store_true", help="立即發送一則 Telegram 測試通知即結束")
@@ -1451,8 +1458,9 @@ def main() -> int:
             logger.info("今日 %s 為非交易日（%s），自動結束不啟動盤中監控。", now.strftime("%Y-%m-%d"), day_reason)
             return 0
 
-    line_token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
-    line_user_id = os.getenv("LINE_USER_ID", "").strip()
+    line_notify = (not args.no_line) and is_line_notify_enabled()
+    line_token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip() if line_notify else ""
+    line_user_id = os.getenv("LINE_USER_ID", "").strip() if line_notify else ""
     if not args.dry_run and not (line_token and line_user_id) and not telegram_notify:
         raise RuntimeError(
             "請至少在 .env 設定一組推播通道（LINE_CHANNEL_ACCESS_TOKEN + LINE_USER_ID 或 TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID）。"

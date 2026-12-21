@@ -403,6 +403,10 @@ def format_report(candidates: List[Candidate], mode: str, top_n: int) -> str:
 
 
 def send_line_message(text: str) -> None:
+    flag = os.getenv("ENABLE_LINE_NOTIFY", "true").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        print("[提示] 已於 .env 設定 ENABLE_LINE_NOTIFY=false，略過 LINE 推播。")
+        return
     token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
     user_id = os.getenv("LINE_USER_ID", "").strip()
     if not token or not user_id:
