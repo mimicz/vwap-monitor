@@ -2,7 +2,7 @@
 
 結合 **富邦新一代 API (`fubon-neo`)** 與 **臺灣證券交易所 OpenAPI** 的台股盤中 5 分 K + VWAP 標準差通道監控、自動選股與歷史回測工具。
 
-> **安全邊界聲明**：本專案**嚴格僅做行情查詢、策略計算與訊號推播**，不包含任何自動下單或委託 API；所有帳號、憑證與推播 Token 皆存放於本機 `.env`（已於 `.gitignore` 排除），絕不寫入程式碼或日誌。
+> **安全邊界聲明**：本專案**嚴格僅做行情查詢、帳務唯讀查詢（`fetch_fills_fubon.py` 的 `filled_history`）、策略計算與訊號推播**，不包含任何自動下單或委託 API；所有帳號、憑證、推播 Token 與真實成交紀錄皆於 `.gitignore` 排除，絕不寫入程式碼或提交至 Git。
 
 ---
 
@@ -12,14 +12,17 @@
   - 盤前初篩（免金鑰，證交所 OpenAPI）：20–40 元、昨量 ≥ 20,000 張、排除注意股／處置股與原型 ETF。
   - 早盤即時複篩（富邦 Snapshot）：搭配 **近 20 日平均日振幅 ≥ 3.5%** 高波動濾網、開幅 `-3% ~ +3%`、早盤漲跌 `-3% ~ +6%` 與早盤量 ≥ 3,000 張，並附上 14 日滾動 **RVOL** 參考標籤。
 - **盤中 5 分 K + VWAP ±1σ / ±2σ 即時監控 (`fubon_vwap_monitor.py`)**
-  - 共用核心 [strategy_core.py](strategy_core.py) 確保監控與回測邏輯 100% 一致。
+  - 共用核心 [strategy_core.py](strategy_core.py) 確保監控與回測邏輯 100% 一致；可透過 `--exit-profile` 切換至與回測共用的 `exit_rules.py` 出場規則（預設 `legacy`）。
   - **做多訊號（`09:20–12:00`）**：`A級｜出量突破早盤高點`、`B級｜回踩均價線轉強`（含 `<= +1σ` 防追高護欄）。
   - **做空訊號（`09:20–11:00`）**：`反彈不過均價線續殺`（含 `> -2σ` 防追空地板護欄），並自動追蹤「**空單買進回補（停利／停損）**」提醒。
   - **真實成本追蹤 (`positions.txt`) 與觀察清單 (`watchlist.txt`) 盤中熱重載**：盤中編輯存檔即於下一次 5 分鐘巡檢生效，免重開程式。
-  - **多通道即時推播**：支援 **LINE Messaging API**、**Telegram Bot API**、**Windows 原生桌面通知**，並自動寫入每日 `logs/signals_YYYYMMDD.csv` 供複盤。
-- **歷史回測工具 (`fubon_vwap_backtester.py`)**
-  - 支援富邦 API 真實 5 分 K（`--source fubon`）、本機 CSV（`--source csv`）與免金鑰內建範例（`--demo`）。
-  - 支援雙向回測（`--side long|short|both`）、自訂手續費折扣（`--cost-rate 0.0024`）、舊版對照（`--compare-v1`）與 CSV 明細匯出。
+  - **多通道即時推播**：支援 **Telegram Bot API**、**LINE Messaging API**、**Windows 原生桌面通知**（皆可透過 `.env` 的 `ENABLE_TELEGRAM_NOTIFY`／`ENABLE_LINE_NOTIFY`／`ENABLE_WINDOWS_NOTIFY` 或啟動參數 `--no-telegram`／`--no-line`／`--no-win-notify` 獨立開關），並自動寫入每日 `logs/signals_YYYYMMDD.csv` 供複盤。
+- **回測引擎 v2 與出場規則研究 (`backtest_v2.py`、`exit_study.py`)**
+  - 以真實條件評估策略：下一根開盤成交＋滑價、限價停利需穿價 1 檔、台股實際手續費折數與當沖稅、樣本內／樣本外切分、每日損益 t 值與隨機進場對照組（詳見 [README_backtest_v2.md](README_backtest_v2.md) 與 [README_exit_rules.md](README_exit_rules.md)）。
+  - 舊版 `fubon_vwap_backtester.py` 以訊號 K 收盤成交且無滑價（結果偏樂觀），建議改用 `backtest_v2.py`。
+- **實盤對帳與策略研究**
+  - 唯讀下載自身成交紀錄（`fetch_fills_fubon.py`），並配對當沖回合、扣除稅費、檢查紀律與對照推播延遲／滑價（`reconcile_fills.py`）。
+  - 實證研究腳本：盤中 vs 隔夜報酬拆解（`overnight_study.py`）、開盤跳空策略（`gap_study.py`）、虧損加碼回測（`scaling_study.py`）。
 
 ---
 
@@ -58,16 +61,27 @@ Copy-Item .env.example .env
 # 依 watchlist.txt 啟動盤中監控（或直接雙擊 run_monitor.bat）
 .venv\Scripts\python.exe fubon_vwap_monitor.py --watchlist-file watchlist.txt
 
-# 盤中追蹤真實成交部位（複製 positions.txt.example 為 positions.txt，格式：代號,LONG/SHORT,成交均價,張數）
+# 盤中追蹤真實成交部位（複製 positions.txt.example 為 positions.txt，格式：代號,LONG/SHORT,成交均價,張數[,進場時間,初始停損價]）
 
-# 免金鑰回測範例（含舊版 v1 vs 最新 v3 對照）
-.venv\Scripts\python.exe fubon_vwap_backtester.py --demo --compare-v1
+# 下載歷史 5 分 K 資料（請於收盤 13:35 後、監控結束再執行）
+.venv\Scripts\python.exe fetch_data_fubon.py --make-pool pool.txt --pool-min-price 10 --pool-max-price 100 --pool-min-volume 5000
+.venv\Scripts\python.exe fetch_data_fubon.py --symbols-file pool.txt --start 2023-05-23
 
-# 接富邦 API 雙向回測（3 折手續費試算）
-.venv\Scripts\python.exe fubon_vwap_backtester.py --source fubon --symbol 2409 --start 2026-11-10 --end 2026-12-10 --cost-rate 0.0024 --side both --compare-v1
+# 回測 v2（手續費 3 折、滑價 1.5 檔；--synthetic 為隨機漫步自我檢查）
+.venv\Scripts\python.exe backtest_v2.py --data-dir data\5m --commission-discount 0.3 --slippage-ticks 1.5 --compare-original --orb-top-n 3 --export out
+.venv\Scripts\python.exe exit_study.py --data-dir data\5m --commission-discount 0.3 --slippage-ticks 1.5 --side long
 
-# 執行完整單元測試（26 項）
-.venv\Scripts\python.exe -m unittest discover -s . -p "test_*.py" -v
+# 實盤成交紀錄唯讀下載與對帳（收盤後執行）
+.venv\Scripts\python.exe fetch_fills_fubon.py
+.venv\Scripts\python.exe reconcile_fills.py --commission-discount 0.3 --since 2026-11-01
+
+# 策略研究腳本
+.venv\Scripts\python.exe overnight_study.py --commission-discount 0.3 --export out\overnight
+.venv\Scripts\python.exe gap_study.py --commission-discount 0.3
+.venv\Scripts\python.exe scaling_study.py --commission-discount 0.3 --slippage-ticks 1.5
+
+# 執行完整單元測試（117 項）
+.venv\Scripts\python.exe -m unittest discover -s . -p "test_*.py" -q
 ```
 
 ### 5. 設定 Windows 每日開盤排程（選用）
@@ -85,13 +99,19 @@ powershell -ExecutionPolicy Bypass -File .\register_schedule.ps1
 | `strategy_core.py` | 共用策略核心（VWAP、±1σ / ±2σ 通道、多空訊號與出場規則） |
 | `rvol_cache.py` | 14 日 RVOL 基準快取與 20 日平均日振幅快取模組 |
 | `fubon_stock_screener.py` | 證交所盤前初篩 ＋ 富邦早盤多空即時複篩 |
-| `fubon_vwap_monitor.py` | 盤中 5 分 K 監控、熱重載、多通道推播與複盤 CSV 記錄 |
-| `fubon_vwap_backtester.py` | 歷史 5 分 K 策略回測與版本對照工具 |
-| `telegram_notify.py` | Telegram Bot API 推播模組 |
-| `windows_notify.py` | Windows 原生 Toast / NotifyIcon 桌面通知模組 |
+| `fubon_vwap_monitor.py` | 盤中 5 分 K 監控、熱重載、多通道推播（含 `--exit-profile`）與複盤 CSV 記錄 |
+| `fubon_vwap_backtester.py` | 舊版歷史 5 分 K 回測工具（僅供參考，建議改用 `backtest_v2.py`） |
+| `backtest_v2.py` / `bt2_engine.py` / `bt2_strategies.py` | 回測引擎 v2（下一根開盤＋滑價、穿價停利、樣本內／外、隨機對照） |
+| `exit_rules.py` / `bt2_exit_strategies.py` / `exit_study.py` / `monitor_exit_bridge.py` | 共用出場規則研究與監控橋接模組 |
+| `tw_market.py` / `fetch_data_fubon.py` / `make_synthetic_data.py` | 台股檔位與成本模型、歷史 5 分 K 下載器、隨機漫步假資料產生器 |
+| `fetch_fills_fubon.py` / `reconcile_fills.py` | 唯讀下載自身成交紀錄與當沖回合對帳工具 |
+| `overnight_study.py` / `gap_strategies.py` / `gap_study.py` / `scaling_study.py` | 隔夜 vs 盤中報酬、跳空策略與虧損加碼實證研究腳本 |
+| `telegram_notify.py` / `windows_notify.py` | Telegram Bot API 與 Windows 原生桌面通知模組 |
 | `run_morning_auto.bat` / `run_monitor.bat` | Windows 一鍵啟動批次檔 |
 | `register_schedule.ps1` | Windows 工作排程器註冊腳本 |
-| `test_*.py` | 單元測試與推播連線測試工具 |
+| `handoff_v3_backtest_research.md` | v3 完整交接文件與研究結論摘要 |
+| `README_backtest_v2.md` / `README_exit_rules.md` | 回測 v2 與出場規則詳細使用說明 |
+| `test_*.py` | 單元測試（117 項）與推播連線測試工具 |
 
 ---
 
