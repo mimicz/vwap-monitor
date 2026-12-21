@@ -19,6 +19,10 @@ __pycache__/
 *_AI*
 archive/
 
+# 回測用的歷史行情與快取（可用 fetch_data_fubon.py、overnight_study.py 重新產生）
+data/
+out/
+
 # 執行紀錄與暫存資料
 logs/
 log/

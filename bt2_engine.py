@@ -73,6 +73,7 @@ class EntryIntent:
     sl_dist: Optional[float] = None      # 相對成交價的停損距離（元，例如 ATR × 0.1）
     tp_r: Optional[float] = None         # 停利 = 成交價 ± tp_r × 初始風險
     min_sl_ticks: float = 0.0            # 停損至少離成交價幾檔
+    entry_slip_ticks: Optional[float] = None  # 進場滑價檔數（None = 用 CostModel 設定；0 = 參與集合競價）
     signal_index: int = -1
 
 
@@ -143,6 +144,10 @@ class Strategy:
 
     def wants_day(self, day: DayData) -> bool:
         return True
+
+    def preopen_entry(self, day: DayData) -> Optional[EntryIntent]:
+        """開盤集合競價一結束就知道的資訊（開盤價、昨收）決定的進場，於第一根 K 棒開盤成交。"""
+        return None
 
     def entry_signal(self, day: DayData, i: int) -> Optional[EntryIntent]:
         return None
@@ -440,6 +445,12 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
             initial_stop=sl,
         )
 
+    pre = strategy.preopen_entry(day)
+    if pre is not None:
+        pre.signal_index = 0
+        pending_entry = pre
+        n_entries += 1
+
     for i, bar in enumerate(bars):
         # (a) 上一根收盤決定的出場：本根開盤市價執行
         if pos is not None and pending_exit and not _limit_locked(bar, day.ref_price, pos.side):
@@ -454,7 +465,8 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
             if bar.time >= cfg.time_exit:
                 pending_entry = None
             elif it.order == "market":
-                pos = open_position(it, i, apply_slippage(bar.open, slip, adverse), False)
+                slip_e = it.entry_slip_ticks if it.entry_slip_ticks is not None else slip
+                pos = open_position(it, i, apply_slippage(bar.open, slip_e, adverse), False)
                 pos = pos if pos.shares > 0 else None
                 pending_entry = None
             elif it.order == "stop":
