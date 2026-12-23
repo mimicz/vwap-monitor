@@ -6,7 +6,11 @@ from __future__ import annotations
 import unittest
 
 from backtest_v2 import _verdict
-from bt2_engine import DayData, EngineConfig, EntryIntent, Strategy, Trade, run_day, summarize
+from bt2_engine import (
+    DayData, EngineConfig, EntryIntent, Strategy, Trade, apply_daily_loss_cap, run_day, summarize,
+)
+from bt2_exit_strategies import ExitWrappedStrategy
+from exit_rules import ExitProfile
 from strategy_core import Candle, compute_vwap_and_bands
 from tw_market import CostModel
 
@@ -60,9 +64,9 @@ class TestLimitFill(unittest.TestCase):
         self.assertEqual(_run(29.65, side="SHORT", tp=29.70).exit_reason, "限價停利")
 
 
-def _trade(date: str, net: float) -> Trade:
-    return Trade(strategy="s", symbol="T", date=date, side="LONG", label="x", signal_time="09:00",
-                 entry_time="09:05", entry_price=30.0, exit_time="10:00", exit_price=30.0, exit_reason="r",
+def _trade(date: str, net: float, entry_time: str = "09:05", exit_time: str = "10:00", symbol: str = "T") -> Trade:
+    return Trade(strategy="s", symbol=symbol, date=date, side="LONG", label="x", signal_time="09:00",
+                 entry_time=entry_time, entry_price=30.0, exit_time=exit_time, exit_price=30.0, exit_reason="r",
                  shares=1000, gross=net, commission=0, tax=0, net=net, ret_pct=net / 300.0,
                  r_multiple=None, mfe_pct=0.0, mae_pct=0.0, bars_held=1)
 
@@ -80,6 +84,71 @@ class TestDailyT(unittest.TestCase):
     def test_verdict_uses_daily_t(self):
         oos = {"n": 40, "expectancy": 120.0, "t_stat": 3.0, "t_stat_daily": 1.5}
         self.assertIn("1.50", _verdict(oos, beat_random=3.0))
+
+    def test_goal_metrics(self):
+        trades = [
+            _trade("2026-11-01", 500),
+            _trade("2026-11-02", -200),
+            _trade("2026-11-03", 100),
+            _trade("2026-12-01", -300),
+            _trade("2026-12-01", -100),
+        ]
+        m = summarize(trades)
+        self.assertEqual(m["n_days"], 4)
+        self.assertAlmostEqual(m["avg_trades_per_day"], 5 / 4)
+        self.assertAlmostEqual(m["win_day_rate"], 0.5)
+        self.assertEqual(m["n_months"], 2)
+        self.assertAlmostEqual(m["win_month_rate"], 0.5)
+
+
+class TestDailyLossCap(unittest.TestCase):
+    def test_stops_new_entries_causally_and_resets_next_day(self):
+        trades = [
+            # t1 exits at 09:30 with -10,000; t2 entered at 09:20 BEFORE t1 closed so it still runs
+            _trade("2026-12-01", -10_000, entry_time="09:05", exit_time="09:30", symbol="A"),
+            _trade("2026-12-01", 2_000, entry_time="09:20", exit_time="09:40", symbol="B"),
+            # t3 enters at 09:35 when t1 is already closed (-10,000 <= -10,000) -> blocked!
+            _trade("2026-12-01", -5_000, entry_time="09:35", exit_time="10:00", symbol="C"),
+            # Next day resets cleanly
+            _trade("2026-12-02", 3_000, entry_time="09:05", exit_time="09:30", symbol="A"),
+        ]
+        kept, hit_days = apply_daily_loss_cap(trades, 10_000.0)
+        self.assertEqual(hit_days, 1)
+        self.assertEqual([(t.date, t.symbol) for t in kept],
+                         [("2026-12-01", "A"), ("2026-12-01", "B"), ("2026-12-02", "A")])
+
+    def test_disabled_when_non_positive(self):
+        trades = [_trade("2026-12-01", -20_000), _trade("2026-12-01", -5_000)]
+        kept, hit_days = apply_daily_loss_cap(trades, 0.0)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(hit_days, 0)
+
+
+class PreopenOneShot(Strategy):
+    name = "preopen_one"
+
+    def preopen_entry(self, day):
+        return EntryIntent(side="LONG", label="pre", sl_pct=1.0, tp_pct=1.0)
+
+
+class TestExitWrappedPreopen(unittest.TestCase):
+    def test_preopen_entry_is_forwarded_and_adapted(self):
+        day = DayData("T", "2026-12-01", 30.0, _bars([
+            ("09:00", 30.0, 30.2, 29.8, 30.1, 100),
+            ("09:05", 30.1, 30.3, 30.0, 30.2, 100),
+            ("13:15", 30.2, 30.3, 30.1, 30.2, 100),
+        ]))
+        prof = ExitProfile(name="custom_pct", init_stop="pct", init_stop_value=2.0, target_pct=3.0)
+        wrapped = ExitWrappedStrategy(PreopenOneShot(), prof)
+        it = wrapped.preopen_entry(day)
+        self.assertIsNotNone(it)
+        self.assertEqual(it.sl_pct, 2.0)
+        self.assertEqual(it.tp_pct, 3.0)
+        # Also verify it actually trades from bar 0 when executed through run_day
+        cfg = EngineConfig(notional=30_000, cost=CostModel(slippage_ticks=0))
+        trs = run_day(wrapped, day, cfg)
+        self.assertEqual(len(trs), 1)
+        self.assertEqual(trs[0].entry_time, "09:00")
 
 
 if __name__ == "__main__":

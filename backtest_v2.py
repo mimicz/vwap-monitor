@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from bt2_engine import (
-    DayData, EngineConfig, Trade, UniverseFilter, breakdown, export_trades, load_universe,
+    DayData, EngineConfig, Trade, UniverseFilter, apply_daily_loss_cap, breakdown, export_trades, load_universe,
     random_benchmark, run_strategy, split_by_date, summarize, tag_top_rvol,
 )
 from bt2_strategies import STRATEGY_HELP, build_strategy
@@ -167,6 +167,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ev = ap.add_argument_group("驗證與輸出")
     ev.add_argument("--split-frac", type=float, default=0.6, help="前 60%% 交易日為樣本內，其餘為樣本外")
+    ev.add_argument("--daily-loss-cap", type=float, default=10_000.0,
+                    help="單日虧損停手模擬上限（元，預設 10000；<=0 停用）")
     ev.add_argument("--random-runs", type=int, default=200, help="隨機進場對照次數（0=不跑）")
     ev.add_argument("--compare-original", action="store_true", help="另跑一次舊版假設（收盤成交、零滑價）對照")
     ev.add_argument("--export", help="輸出交易明細 CSV 的資料夾")
@@ -273,6 +275,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             if m_all.get("n"):
                 print(f"    平均最大有利 {m_all['avg_mfe']:.2f}%｜平均最大不利 {m_all['avg_mae']:.2f}%"
                       f"｜平均 R 倍數 {_fmt_num(m_all['avg_r'])}")
+                print(f"    目標指標（全樣本）：每日 {_fmt_num(m_all['avg_trades_per_day'], 2)} 筆｜"
+                      f"賺錢日 {_fmt_pct(m_all['win_day_rate'])}（{int(m_all['n_days'])} 天）｜"
+                      f"賺錢月 {_fmt_pct(m_all['win_month_rate'])}（{int(m_all['n_months'])} 個月）")
+                if split and m_oos.get("n"):
+                    print(f"    目標指標（樣本外）：每日 {_fmt_num(m_oos['avg_trades_per_day'], 2)} 筆｜"
+                          f"賺錢日 {_fmt_pct(m_oos['win_day_rate'])}（{int(m_oos['n_days'])} 天）｜"
+                          f"賺錢月 {_fmt_pct(m_oos['win_month_rate'])}（{int(m_oos['n_months'])} 個月）")
+                if a.daily_loss_cap > 0:
+                    capped, hit_days = apply_daily_loss_cap(trades, a.daily_loss_cap)
+                    mc = summarize(capped)
+                    print(f"    單日 -{_fmt_money(a.daily_loss_cap)} 停手模擬（全樣本）："
+                          f"保留 {mc['n']}/{m_all['n']} 筆｜觸發 {hit_days} 天｜"
+                          f"累計淨損益 {_fmt_money(mc['total_net'])} 元｜最大回撤 {_fmt_money(mc['max_dd'])} 元")
         print(f"  ➜ 判讀：{_verdict(m_oos if split else m_all, beat)}")
 
         summary_rows.append((name, m_all, m_in, m_oos, beat))
@@ -283,7 +298,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         out = Path(a.export) / "summary.csv"
         out.parent.mkdir(parents=True, exist_ok=True)
         keys = ["n", "win_rate", "avg_win", "avg_loss", "payoff", "be_win_rate", "expectancy",
-                "expectancy_pct", "cost_per_trade", "pf", "total_net", "max_dd", "t_stat", "n_days", "t_stat_daily"]
+                "expectancy_pct", "cost_per_trade", "pf", "total_net", "max_dd", "t_stat", "n_days",
+                "avg_trades_per_day", "win_day_rate", "n_months", "win_month_rate", "t_stat_daily"]
         with out.open("w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
             w.writerow(["strategy", "segment"] + keys + ["beat_random"])

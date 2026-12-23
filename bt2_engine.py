@@ -683,10 +683,16 @@ def summarize(trades: Sequence[Trade]) -> Dict[str, float]:
     # 同一天的多筆交易受同一個大盤影響、彼此相關，逐筆算 t 值會高估顯著性；
     # 改把每天的損益加總，用「每日損益」的變異估計每筆期望值的標準誤。
     by_day: Dict[str, float] = {}
+    by_month: Dict[str, float] = {}
     for t in trades:
         by_day[t.date] = by_day.get(t.date, 0.0) + t.net
+        mkey = t.date[:7]
+        by_month[mkey] = by_month.get(mkey, 0.0) + t.net
     daily = list(by_day.values())
     n_days = len(daily)
+    n_months = len(by_month)
+    win_days = sum(1 for x in daily if x > 0)
+    win_months = sum(1 for x in by_month.values() if x > 0)
     sd_daily = statistics.stdev(daily) if n_days > 1 else 0.0
     se_exp_daily = (n_days / n) * sd_daily / math.sqrt(n_days) if n_days > 1 else float("nan")
     return {
@@ -705,12 +711,46 @@ def summarize(trades: Sequence[Trade]) -> Dict[str, float]:
         "max_dd": max_drawdown(nets),
         "t_stat": (statistics.fmean(nets) / (sd / math.sqrt(n))) if sd > 0 else 0.0,
         "n_days": n_days,
+        "avg_trades_per_day": n / n_days,
+        "win_day_rate": win_days / n_days,
+        "n_months": n_months,
+        "win_month_rate": win_months / n_months,
         "se_expectancy_daily": se_exp_daily,
         "t_stat_daily": (statistics.fmean(nets) / se_exp_daily) if (n_days > 1 and se_exp_daily > 0) else 0.0,
         "avg_r": statistics.fmean(rs) if rs else float("nan"),
         "avg_mfe": statistics.fmean(t.mfe_pct for t in trades),
         "avg_mae": statistics.fmean(t.mae_pct for t in trades),
     }
+
+
+def apply_daily_loss_cap(trades: Sequence[Trade], max_daily_loss: float = 10_000.0) -> Tuple[List[Trade], int]:
+    """
+    模擬單日虧損停手上限（預設 -10,000 元）：
+    只以「新進場前已經平倉（exit_time <= entry_time）」的當日已實現損益判斷，避免偷看未來損益。
+    一旦當日已實現損益 <= -max_daily_loss，該日後續新進場不再執行；隔日歸零重置。
+    回傳 (保留的交易列表, 觸發停手的交易日數)。
+    """
+    if max_daily_loss <= 0:
+        return list(trades), 0
+    by_day: Dict[str, List[Trade]] = {}
+    for t in trades:
+        by_day.setdefault(t.date, []).append(t)
+    kept: List[Trade] = []
+    days_stopped = 0
+    for d in sorted(by_day):
+        day_trades = sorted(by_day[d], key=lambda t: (t.entry_time, t.symbol, t.exit_time))
+        taken: List[Trade] = []
+        hit = False
+        for t in day_trades:
+            realized = sum(prev.net for prev in taken if prev.exit_time <= t.entry_time)
+            if realized <= -max_daily_loss:
+                hit = True
+                continue
+            taken.append(t)
+            kept.append(t)
+        if hit:
+            days_stopped += 1
+    return kept, days_stopped
 
 
 def split_by_date(trades: Sequence[Trade], split_date: Optional[str]) -> Tuple[List[Trade], List[Trade]]:
@@ -739,6 +779,6 @@ def export_trades(path: Path, trades: Sequence[Trade]) -> None:
 __all__ = [
     "DayData", "EntryIntent", "Position", "Trade", "EngineConfig", "Strategy", "UniverseFilter",
     "load_symbol_csv", "build_days", "load_universe", "tag_top_rvol", "run_day", "run_strategy",
-    "random_benchmark", "summarize", "split_by_date", "breakdown", "export_trades", "max_drawdown",
-    "tick_size",
+    "random_benchmark", "summarize", "apply_daily_loss_cap", "split_by_date", "breakdown", "export_trades",
+    "max_drawdown", "tick_size",
 ]

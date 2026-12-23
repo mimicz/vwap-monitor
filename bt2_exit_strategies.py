@@ -61,6 +61,9 @@ class ExitWrappedStrategy(Strategy):
         it.min_sl_ticks = p.min_stop_ticks
         return it
 
+    def preopen_entry(self, day: DayData) -> Optional[EntryIntent]:
+        return self._adapt(day, self.base.preopen_entry(day))
+
     def entry_signal(self, day: DayData, i: int) -> Optional[EntryIntent]:
         return self._adapt(day, self.base.entry_signal(day, i))
 
