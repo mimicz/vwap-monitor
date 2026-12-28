@@ -62,6 +62,13 @@ from strategy_core import (
     round_down_tw_tick,
     round_up_tw_tick,
 )
+from closing_auction_advisor import (
+    AuctionAdvice,
+    DEFAULT_MODEL_PATH,
+    format_auction_advisory,
+    load_auction_model,
+    score_symbol_auction,
+)
 from telegram_notify import is_telegram_notify_enabled, send_telegram_message
 import monitor_exit_bridge as exit_bridge
 from windows_notify import send_windows_notification
@@ -1280,6 +1287,7 @@ def run_auto_morning_screen(
     """
     from fubon_stock_screener import (
         ScreenerConfig,
+        describe_screener_scope,
         format_report,
         run_intraday_screen,
         run_premarket_screen,
@@ -1291,6 +1299,7 @@ def run_auto_morning_screen(
         min_early_volume_lots=min_early_vol,
         min_avg_range_20d_pct=min_avg_range_20d,
     )
+    scope_desc = describe_screener_scope(cfg)
     today_str = datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d")
     premarket_pool = None
     rvol_baseline: Dict[str, Dict[str, float]] = load_rvol_cache(today_str)
@@ -1300,7 +1309,7 @@ def run_auto_morning_screen(
     if not screen_now and datetime.now(TZ_TAIPEI) < datetime.now(TZ_TAIPEI).replace(hour=9, minute=15, second=5, microsecond=0):
         logger.info("利用盤前空檔預先執行盤前初篩、14 日 RVOL 與 20 日均振幅快取...")
         premarket_pool = run_premarket_screen(cfg, dump_raw=dump_raw)
-        logger.info("盤前初篩完成：共 %d 檔符合 20~40 元、昨量 >= 2 萬張、非注意／處置股。", len(premarket_pool))
+        logger.info("盤前初篩完成：共 %d 檔符合 %s。", len(premarket_pool), scope_desc)
         if premarket_pool:
             pool_syms = [c.symbol for c in premarket_pool]
             rvol_baseline = build_or_update_rvol_cache(
@@ -1309,12 +1318,13 @@ def run_auto_morning_screen(
                 date_str=today_str,
                 logger=logger,
             )
-            volatility_map = build_or_update_volatility_cache(
-                session.rest_stock,
-                pool_syms,
-                date_str=today_str,
-                logger=logger,
-            )
+            if min_avg_range_20d > 0:
+                volatility_map = build_or_update_volatility_cache(
+                    session.rest_stock,
+                    pool_syms,
+                    date_str=today_str,
+                    logger=logger,
+                )
             logger.info(
                 "盤前快取已備妥（RVOL %d 檔｜20日均振幅 %d 檔，門檻 >= %.1f%%）。",
                 len(rvol_baseline),
@@ -1339,7 +1349,7 @@ def run_auto_morning_screen(
     )
     if premarket_pool is None:
         premarket_pool = run_premarket_screen(cfg, dump_raw=dump_raw)
-        logger.info("盤前初篩完成：共 %d 檔符合 20~40 元、昨量 >= 2 萬張、非注意／處置股。", len(premarket_pool))
+        logger.info("盤前初篩完成：共 %d 檔符合 %s。", len(premarket_pool), scope_desc)
         if premarket_pool and min_avg_range_20d > 0:
             volatility_map = build_or_update_volatility_cache(
                 session.rest_stock,
@@ -1386,6 +1396,56 @@ def run_auto_morning_screen(
     return selected_symbols
 
 
+def run_auction_advisor_once(
+    session: FubonSession,
+    watchlist: Sequence[str],
+    manual_positions: Sequence[ManualPosition],
+    model: dict,
+    line_token: str,
+    line_user_id: str,
+    *,
+    as_of_date: str,
+    dry_run: bool = False,
+    win_notify: bool = True,
+    telegram_notify: bool = True,
+    logger: logging.Logger,
+) -> Optional[str]:
+    """
+    於 13:23:30 左右（連續撮合 13:25 結束前約 90 秒）執行一次尾盤最後一盤下單時機評估。
+    僅用於優化「既有買賣／平倉單」的執行時機，絕不作獨立進場訊號。
+    """
+    manual_syms = {p.symbol for p in manual_positions}
+    symbols = list(dict.fromkeys(list(watchlist) + [p.symbol for p in manual_positions]))
+    if not symbols:
+        return None
+    advices: List[AuctionAdvice] = []
+    for sym in symbols:
+        try:
+            quote = session.fetch_quote(sym)
+            candles_resp = session.fetch_candles(sym)
+            raw_bars = candles_resp.get("data", []) if isinstance(candles_resp, dict) else []
+            candles = parse_candles_with_vwap(raw_bars)
+            ref_price = float(quote.get("referencePrice") or quote.get("previousClose") or 0)
+            adv = score_symbol_auction(sym, candles, ref_price, model, as_of_date=as_of_date)
+            if adv is not None:
+                advices.append(adv)
+        except Exception as exc:
+            logger.warning("[尾盤顧問] %s 評估失敗（略過）：%s", sym, exc)
+
+    msg = format_auction_advisory(advices, manual_symbols=manual_syms)
+    if not msg:
+        logger.info("[尾盤顧問] 評估完成（%d 檔），目前皆屬中性且無持股需提醒。", len(advices))
+        return None
+    logger.info("[尾盤顧問] 推播 13:23 下單時機優化參考（%d 檔評估）。", len(advices))
+    print("\n" + msg + "\n")
+    send_line_message(msg, line_token, line_user_id, dry_run=dry_run, logger=logger)
+    if telegram_notify:
+        send_telegram_message(msg, dry_run=dry_run, logger=logger)
+    if win_notify:
+        send_windows_notification("13:23 尾盤下單時機參考", "已更新最後一盤方向偏斜與甩尾風險，請見 Telegram。", logger=logger)
+    return msg
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="富邦 Neo API 盤中 5 分 K + VWAP 監控推播")
     parser.add_argument("--once", action="store_true", help="僅執行單次檢查即結束")
@@ -1399,12 +1459,13 @@ def main() -> int:
     parser.add_argument("--screen-now", action="store_true", help="搭配 --auto-screen，立即執行複篩不等到 09:15")
     parser.add_argument("--screen-top", type=int, default=5, help="搭配 --auto-screen，自動選股取前 N 檔（預設 5）")
     parser.add_argument("--screen-min-vol", type=int, default=3000, help="搭配 --auto-screen，早盤最低量門檻（張，預設 3000）")
-    parser.add_argument("--screen-min-range", type=float, default=3.5, help="搭配 --auto-screen，近 20 日平均日振幅下限 %%（預設 3.5，設 0 關閉）")
+    parser.add_argument("--screen-min-range", type=float, default=0.0, help="搭配 --auto-screen，近 20 日平均日振幅下限 %%（預設 0 關閉，符合 ETF 模式）")
     parser.add_argument("--fallback-env", action="store_true", help="搭配 --auto-screen，若早盤複篩為 0 檔時改監控 .env 預設清單")
     parser.add_argument("--a-only", action="store_true", help="僅推播 A 級起漲訊號（30日實測勝率最高，仍保留起跌與轉弱警訊）")
     parser.add_argument("--no-win-notify", action="store_true", help="停用 Windows 電腦桌面通知")
     parser.add_argument("--no-line", action="store_true", help="停用 LINE 推播通知")
     parser.add_argument("--no-telegram", action="store_true", help="停用 Telegram 推播通知")
+    parser.add_argument("--no-auction-advisor", action="store_true", help="停用 13:23 尾盤最後一盤下單時機優化提醒")
     parser.add_argument("--test-notify", action="store_true", help="立即發送一則 Windows 桌面測試通知即結束")
     parser.add_argument("--test-telegram", action="store_true", help="立即發送一則 Telegram 測試通知即結束")
     parser.add_argument("--scheduled", action="store_true", help="標記為 Windows 工作排程啟動（結束時不暫停等待按鍵）")
@@ -1602,6 +1663,14 @@ def main() -> int:
         # 若啟動時已過 13:20，視為今日已過提醒時點，避免盤中重啟時誤發
         start_hhmm = start_now.hour * 100 + start_now.minute
         time_stop_reminded = start_hhmm >= 1320
+        auction_model = None if args.no_auction_advisor else load_auction_model(DEFAULT_MODEL_PATH)
+        if not args.no_auction_advisor and auction_model is None:
+            logger.info("[尾盤顧問] 未找到 %s，停用 13:23 尾盤下單時機提醒（執行 closing_auction_advisor.py --train 可建立）。", DEFAULT_MODEL_PATH.name)
+        elif auction_model is not None:
+            meta = auction_model.get("meta") or {}
+            logger.info("[尾盤顧問] 已啟用 13:23 下單時機優化提醒（OOS 方向 AUC=%s｜波動≥1%% AUC=%s）。",
+                        meta.get("oos_dir_auc_non_flat"), meta.get("oos_vol_auc_1pct"))
+        auction_advised = (auction_model is None) or (start_hhmm >= 1325)
         consecutive_full_failures = 0
         # 只要不是命令列 --watchlist 鎖死名單，盤中自動監聽 watchlist.txt 變更（存檔即生效免重開）
         enable_hot_reload = not bool(args.watchlist.strip())
@@ -1708,6 +1777,22 @@ def main() -> int:
                 active_shorts.clear()
                 time_stop_reminded = True
 
+            if hhmm >= 1323 and not auction_advised and auction_model is not None:
+                run_auction_advisor_once(
+                    session,
+                    watchlist,
+                    manual_positions,
+                    auction_model,
+                    line_token,
+                    line_user_id,
+                    as_of_date=today_str,
+                    dry_run=args.dry_run,
+                    win_notify=win_notify,
+                    telegram_notify=telegram_notify,
+                    logger=logger,
+                )
+                auction_advised = True
+
             # 熱重載 positions.txt（隨時填寫或移除真實成交價，下個 5 分鐘立即生效）
             manual_positions, pos_changed, pos_mtime_ns = sync_positions_if_updated(
                 manual_positions,
@@ -1810,7 +1895,13 @@ def main() -> int:
             else:
                 consecutive_full_failures = 0
 
-            wait_sec = seconds_until_next_5min_close(datetime.now(TZ_TAIPEI), buffer_seconds=5)
+            after_now = datetime.now(TZ_TAIPEI)
+            wait_sec = seconds_until_next_5min_close(after_now, buffer_seconds=5)
+            # 確保在 13:25 連續撮合結束前約 90 秒（13:23:30）準時喚醒發送尾盤下單時機優化提醒
+            if auction_model is not None and not auction_advised:
+                target_adv = after_now.replace(hour=13, minute=23, second=30, microsecond=0)
+                if after_now < target_adv:
+                    wait_sec = min(wait_sec, max(5, (target_adv - after_now).total_seconds()))
             time.sleep(wait_sec)
 
     except KeyboardInterrupt:

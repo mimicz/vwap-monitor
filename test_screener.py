@@ -40,12 +40,25 @@ class FakeRestStock:
 class TestScreenerAndIntegration(unittest.TestCase):
     def test_is_eligible_ticker(self):
         cfg = ScreenerConfig()
-        self.assertTrue(is_eligible_ticker("3481", cfg))
-        self.assertFalse(is_eligible_ticker("00631L", cfg))  # 預設排除 00631L（30日實測做多勝率偏低）
-        self.assertFalse(is_eligible_ticker("00878", cfg))   # 原型高股息 ETF 排除
-        self.assertFalse(is_eligible_ticker("0050", cfg))    # 原型 ETF 排除
+        # 預設：只限 ETF（00 開頭），排除一般上市個股
+        self.assertTrue(is_eligible_ticker("0050", cfg))
+        self.assertTrue(is_eligible_ticker("00878", cfg))
+        self.assertTrue(is_eligible_ticker("00631L", cfg))
+        self.assertTrue(is_eligible_ticker("00632R", cfg))
+        self.assertTrue(is_eligible_ticker("00919", cfg))
+        self.assertTrue(is_eligible_ticker("00687B", cfg))
+        self.assertFalse(is_eligible_ticker("3481", cfg))
+        self.assertFalse(is_eligible_ticker("2330", cfg))
+        self.assertEqual(cfg.min_price, 0.0)
+        self.assertEqual(cfg.max_price, float("inf"))
 
-        cfg_with_etf = ScreenerConfig(leveraged_etf_allowlist=("00631L",))
+        # 切回個股模式：僅保留一般上市 4 碼個股或白名單 ETF
+        cfg_stocks = ScreenerConfig(etf_only=False)
+        self.assertTrue(is_eligible_ticker("3481", cfg_stocks))
+        self.assertFalse(is_eligible_ticker("00631L", cfg_stocks))
+        self.assertFalse(is_eligible_ticker("0050", cfg_stocks))
+
+        cfg_with_etf = ScreenerConfig(etf_only=False, leveraged_etf_allowlist=("00631L",))
         self.assertTrue(is_eligible_ticker("00631L", cfg_with_etf))  # 手動加入白名單才放行
 
     def test_run_intraday_screen_filters_and_scoring(self):

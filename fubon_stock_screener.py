@@ -68,8 +68,9 @@ LINE_PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
 
 @dataclass
 class ScreenerConfig:
-    min_price: float = 20.0
-    max_price: float = 40.0
+    etf_only: bool = True                       # 僅篩選台股 ETF（00 開頭），設 False 可切回一般上市個股
+    min_price: float = 0.0                      # 不限最低股價（<=0 代表不限制）
+    max_price: float = float("inf")             # 不限最高股價（inf 或 <=0 代表不限制）
     min_prev_volume_lots: int = 20_000          # 昨日成交量下限（張）
     min_open_gap_pct: float = -3.0              # 開盤跳空下限（%），防跳空急殺過度追空
     max_open_gap_pct: float = 3.0               # 開盤跳空上限（%），防開高出貨
@@ -77,11 +78,11 @@ class ScreenerConfig:
     min_intraday_change_pct: float = -3.0       # 多空雙向：允許 -3.0% ~ +6.0%（含早盤轉弱可做空標的，距跌停留 >= 7%）
     min_early_volume_lots: int = 3_000          # 09:15~09:20 早盤最低量能（張）
     top_n: int = 5                              # 輸出前 N 檔觀察名單
-    # 半年回測實證：低波動金融／牛皮股覆蓋不了當沖稅費，預設要求近 20 日平均日振幅 >= 3.5%
-    min_avg_range_20d_pct: float = 3.5
+    # ETF 波動度普遍低於個股，預設 0.0 不設硬門檻；若切回個股模式建議手動設 --min-avg-range-20d 3.5
+    min_avg_range_20d_pct: float = 0.0
     # RVOL 僅作顯示參考標籤，預設不設硬門檻（min_rvol=0.0），需要時可用 --min-rvol 手動設定
     min_rvol: float = 0.0
-    # 半年實測 00631L 勝率偏低，預設僅篩一般上市高量個股；需要時可用 --include-etf 00631L 加入
+    # 若 etf_only=False 時，可透過 --include-etf 額外放行指定 ETF
     leveraged_etf_allowlist: tuple[str, ...] = ()
 
 
@@ -162,10 +163,41 @@ def fetch_restricted_symbols(dump_raw: bool = False) -> Tuple[Set[str], Set[str]
     return notice_set, punish_set
 
 
+ETF_CODE_RE = re.compile(r"00[0-9]{2,4}[A-Z]?")
+
+
+def _price_in_range(price: float, cfg: ScreenerConfig) -> bool:
+    if price <= 0:
+        return False
+    if cfg.min_price > 0 and price < cfg.min_price:
+        return False
+    if cfg.max_price > 0 and price > cfg.max_price:
+        return False
+    return True
+
+
+def describe_screener_scope(cfg: ScreenerConfig) -> str:
+    kind = "只限 ETF" if cfg.etf_only else "上市一般個股"
+    has_min = cfg.min_price > 0
+    has_max = cfg.max_price > 0 and cfg.max_price != float("inf")
+    if not has_min and not has_max:
+        price_str = "不限股價"
+    elif has_min and has_max:
+        price_str = f"{cfg.min_price:g}~{cfg.max_price:g}元"
+    elif has_min:
+        price_str = f">={cfg.min_price:g}元"
+    else:
+        price_str = f"<={cfg.max_price:g}元"
+    vol_str = f"昨量>={cfg.min_prev_volume_lots // 10000:g}萬張" if cfg.min_prev_volume_lots % 10000 == 0 else f"昨量>={cfg.min_prev_volume_lots:,}張"
+    return f"{kind}、{price_str}、{vol_str}、非注意/處置股"
+
+
 def is_eligible_ticker(symbol: str, cfg: ScreenerConfig) -> bool:
-    """僅保留 4 碼上市一般個股（非 0 開頭 ETF）或白名單內的槓桿 ETF。"""
+    """預設僅保留台股 ETF（00 開頭）；若 etf_only=False 則保留 4 碼上市一般個股或白名單 ETF。"""
     if symbol in cfg.leveraged_etf_allowlist:
         return True
+    if cfg.etf_only:
+        return bool(ETF_CODE_RE.fullmatch(symbol))
     return bool(re.fullmatch(r"[1-9][0-9]{3}", symbol))
 
 
@@ -190,7 +222,7 @@ def run_premarket_screen(cfg: ScreenerConfig, dump_raw: bool = False) -> List[Ca
         vol_shares = safe_int(r.get("TradeVolume"))
         vol_lots = vol_shares // 1000
 
-        if not (cfg.min_price <= prev_close <= cfg.max_price):
+        if not _price_in_range(prev_close, cfg):
             continue
         if vol_lots < cfg.min_prev_volume_lots:
             continue
@@ -328,7 +360,7 @@ def run_intraday_screen(
 
         if last_p <= 0 or open_p <= 0 or c.prev_close <= 0:
             continue
-        if not (cfg.min_price <= last_p <= cfg.max_price):
+        if not _price_in_range(last_p, cfg):
             continue
 
         gap_pct = (open_p - c.prev_close) / c.prev_close * 100.0
@@ -476,12 +508,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="台股當沖自動選股工具（證交所 OpenAPI + 富邦 Neo API）")
     parser.add_argument("--mode", choices=["premarket", "intraday"], default="premarket", help="premarket=盤前初篩 / intraday=早盤即時複篩")
     parser.add_argument("--top", type=int, default=5, help="顯示前幾檔候選（預設 5）")
+    parser.add_argument("--stocks-only", action="store_true", help="改回篩選上市一般個股（預設只限 ETF）")
+    parser.add_argument("--min-price", type=float, default=0.0, help="最低股價（預設 0=不限制）")
+    parser.add_argument("--max-price", type=float, default=0.0, help="最高股價（預設 0=不限制）")
     parser.add_argument("--min-early-vol", type=int, default=3000, help="早盤最低成交量門檻（張，預設 3000）")
-    parser.add_argument("--min-avg-range-20d", type=float, default=3.5, help="近 20 日平均日振幅下限 %%（排除低波動牛皮股，設 0 關閉，預設 3.5）")
+    parser.add_argument("--min-avg-range-20d", type=float, default=0.0, help="近 20 日平均日振幅下限 %%（預設 0 關閉，個股模式建議 3.5）")
     parser.add_argument("--long-only", action="store_true", help="僅篩選早盤守平盤以上（>=0%%）偏多標的；預設支援多空雙向（-3%% ~ +6%%）")
     parser.add_argument("--min-rvol", type=float, default=0.0, help="早盤 RVOL 下限（預設 0.0 僅顯示參考不設硬門檻）")
     parser.add_argument("--build-rvol-cache", action="store_true", help="為盤前初篩候選池建立 14 日 RVOL 與 20 日均振幅快取（需富邦 API）")
-    parser.add_argument("--include-etf", type=str, default="", help="額外允許的槓桿 ETF 代號（以逗號分隔，例如 00631L）")
+    parser.add_argument("--include-etf", type=str, default="", help="個股模式下額外允許的 ETF 代號（以逗號分隔，例如 00631L）")
     parser.add_argument("--notify-line", action="store_true", help="將結果推播至 LINE")
     parser.add_argument("--notify-telegram", action="store_true", help="將結果推播至 Telegram")
     parser.add_argument("--notify-windows", action="store_true", help="同時發送 Windows 電腦桌面通知")
@@ -492,6 +527,9 @@ def main() -> int:
 
     allow_etfs = tuple(s.strip() for s in args.include_etf.split(",") if s.strip())
     cfg = ScreenerConfig(
+        etf_only=not args.stocks_only,
+        min_price=args.min_price,
+        max_price=args.max_price if args.max_price > 0 else float("inf"),
         top_n=args.top,
         min_early_volume_lots=args.min_early_vol,
         min_avg_range_20d_pct=args.min_avg_range_20d,
@@ -500,7 +538,7 @@ def main() -> int:
         leveraged_etf_allowlist=allow_etfs,
     )
     premarket_pool = run_premarket_screen(cfg, dump_raw=args.dump_raw)
-    print(f"盤前初篩共找到 {len(premarket_pool)} 檔符合「20~40元、昨量>=2萬張、非注意/處置股」之標的。")
+    print(f"盤前初篩共找到 {len(premarket_pool)} 檔符合「{describe_screener_scope(cfg)}」之標的。")
 
     if (args.build_rvol_cache or args.mode == "intraday") and premarket_pool:
         from fubon_neo.sdk import FubonSDK
