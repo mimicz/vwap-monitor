@@ -373,14 +373,14 @@ def _shares_for(price: float, cfg: EngineConfig) -> int:
     return max(1, int(cfg.notional // price))
 
 
-def _limit_locked(bar: Candle, ref_price: float, side: str) -> bool:
+def _limit_locked(bar: Candle, ref_price: float, side: str, symbol: Optional[str] = None) -> bool:
     """整根 K 棒都鎖在漲停（空單回補買不到）或跌停（多單賣不掉）。"""
     if ref_price <= 0 or bar.high != bar.low:
         return False
     from tw_market import round_to_tick
     if side == "SHORT":
-        return bar.low >= round_to_tick(ref_price * 1.10, "down")
-    return bar.high <= round_to_tick(ref_price * 0.90, "up")
+        return bar.low >= round_to_tick(ref_price * 1.10, "down", symbol=symbol)
+    return bar.high <= round_to_tick(ref_price * 0.90, "up", symbol=symbol)
 
 
 def _make_trade(strategy: Strategy, day: DayData, pos: Position, exit_index: int, exit_time: str,
@@ -403,14 +403,19 @@ def _make_trade(strategy: Strategy, day: DayData, pos: Position, exit_index: int
     )
 
 
-def _resolve_levels(intent: EntryIntent, fill: float, side: str) -> Tuple[Optional[float], Optional[float]]:
+def _resolve_levels(
+    intent: EntryIntent,
+    fill: float,
+    side: str,
+    symbol: Optional[str] = None,
+) -> Tuple[Optional[float], Optional[float]]:
     sl, tp = intent.stop_loss, intent.take_profit
     if intent.sl_pct is not None:
         sl = fill * (1 - intent.sl_pct / 100.0) if side == "LONG" else fill * (1 + intent.sl_pct / 100.0)
     if intent.sl_dist is not None and intent.sl_dist > 0:
         sl = fill - intent.sl_dist if side == "LONG" else fill + intent.sl_dist
     if sl is not None and intent.min_sl_ticks > 0:
-        need = intent.min_sl_ticks * tick_size(fill)
+        need = intent.min_sl_ticks * tick_size(fill, symbol=symbol)
         if side == "LONG" and fill - sl < need:
             sl = fill - need
         elif side == "SHORT" and sl - fill < need:
@@ -435,7 +440,7 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
     n_entries = 0
 
     def open_position(intent: EntryIntent, i: int, fill: float, via_stop: bool) -> Position:
-        sl, tp = _resolve_levels(intent, fill, intent.side)
+        sl, tp = _resolve_levels(intent, fill, intent.side, symbol=day.symbol)
         risk = abs(fill - sl) if sl is not None else 0.0
         sig_t = bars[intent.signal_index].time if 0 <= intent.signal_index < len(bars) else bars[i].time
         return Position(
@@ -453,8 +458,8 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
 
     for i, bar in enumerate(bars):
         # (a) 上一根收盤決定的出場：本根開盤市價執行
-        if pos is not None and pending_exit and not _limit_locked(bar, day.ref_price, pos.side):
-            px = apply_slippage(bar.open, slip, -1 if pos.side == "LONG" else +1)
+        if pos is not None and pending_exit and not _limit_locked(bar, day.ref_price, pos.side, symbol=day.symbol):
+            px = apply_slippage(bar.open, slip, -1 if pos.side == "LONG" else +1, symbol=day.symbol)
             trades.append(_make_trade(strategy, day, pos, i, bar.time, px, pending_exit, cfg))
             pos, pending_exit = None, None
 
@@ -466,18 +471,18 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
                 pending_entry = None
             elif it.order == "market":
                 slip_e = it.entry_slip_ticks if it.entry_slip_ticks is not None else slip
-                pos = open_position(it, i, apply_slippage(bar.open, slip_e, adverse), False)
+                pos = open_position(it, i, apply_slippage(bar.open, slip_e, adverse, symbol=day.symbol), False)
                 pos = pos if pos.shares > 0 else None
                 pending_entry = None
             elif it.order == "stop":
                 if bar.time > it.expire_time:
                     pending_entry = None
                 elif it.side == "LONG" and bar.high >= it.trigger:
-                    pos = open_position(it, i, apply_slippage(max(it.trigger, bar.open), slip, adverse), True)
+                    pos = open_position(it, i, apply_slippage(max(it.trigger, bar.open), slip, adverse, symbol=day.symbol), True)
                     pos = pos if pos.shares > 0 else None
                     pending_entry = None
                 elif it.side == "SHORT" and bar.low <= it.trigger:
-                    pos = open_position(it, i, apply_slippage(min(it.trigger, bar.open), slip, adverse), True)
+                    pos = open_position(it, i, apply_slippage(min(it.trigger, bar.open), slip, adverse, symbol=day.symbol), True)
                     pos = pos if pos.shares > 0 else None
                     pending_entry = None
 
@@ -494,7 +499,7 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
                 elif pos.side == "SHORT" and bar.open > ep:
                     post_high = max(ep, bar.close) if not bullish else bar.high
             # 限價停利：價格只「碰到」停利價時，排隊不一定輪到你，預設要穿過 1 檔才算成交
-            tp_buf = tick_size(pos.take_profit) if (pos.take_profit is not None and cfg.limit_fill == "through") else 0.0
+            tp_buf = tick_size(pos.take_profit, symbol=day.symbol) if (pos.take_profit is not None and cfg.limit_fill == "through") else 0.0
             if pos.side == "LONG":
                 pos.mfe = max(pos.mfe, (post_high - ep) / ep * 100.0)
                 pos.mae = min(pos.mae, (post_low - ep) / ep * 100.0)
@@ -515,16 +520,16 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
                 hit_sl, hit_tp = sl_first, not sl_first
 
             gapped = pos.entry_index < i   # 本根開盤前就持有，才有「跳空穿越」的問題
-            if _limit_locked(bar, day.ref_price, pos.side):
+            if _limit_locked(bar, day.ref_price, pos.side, symbol=day.symbol):
                 hit_sl = hit_tp = False   # 鎖死整根，掛單成交不了
             if hit_sl:
                 sl = pos.stop_loss  # type: ignore[assignment]
                 if pos.side == "LONG":
                     raw = min(sl, bar.open) if gapped else sl
-                    px = apply_slippage(raw, slip, -1)
+                    px = apply_slippage(raw, slip, -1, symbol=day.symbol)
                 else:
                     raw = max(sl, bar.open) if gapped else sl
-                    px = apply_slippage(raw, slip, +1)
+                    px = apply_slippage(raw, slip, +1, symbol=day.symbol)
                 trades.append(_make_trade(strategy, day, pos, i, bar.time, px, "盤中停損", cfg))
                 pos, pending_exit = None, None
             elif hit_tp:
@@ -538,12 +543,12 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
 
         # (d) 收盤時：時間出場／策略出場訊號
         if pos is not None:
-            if bar.time >= cfg.time_exit and _limit_locked(bar, day.ref_price, pos.side):
+            if bar.time >= cfg.time_exit and _limit_locked(bar, day.ref_price, pos.side, symbol=day.symbol):
                 pass   # 鎖死，等下一根；收盤仍鎖死時於迴圈後處理
             elif bar.time >= cfg.time_exit:
                 # 13:30 那根是收盤集合競價：單一價格撮合，不另計買賣價差滑價
                 eod_slip = 0.0 if bar.time >= "13:30" else slip
-                px = apply_slippage(bar.close, eod_slip, -1 if pos.side == "LONG" else +1)
+                px = apply_slippage(bar.close, eod_slip, -1 if pos.side == "LONG" else +1, symbol=day.symbol)
                 trades.append(_make_trade(strategy, day, pos, i, bar.time, px, f"{cfg.time_exit}時間出場", cfg))
                 pos = None
             else:
@@ -574,13 +579,13 @@ def run_day(strategy: Strategy, day: DayData, cfg: EngineConfig) -> List[Trade]:
 
     if pos is not None:
         last = bars[-1]
-        if _limit_locked(last, day.ref_price, pos.side):
+        if _limit_locked(last, day.ref_price, pos.side, symbol=day.symbol):
             pen = cfg.lock_penalty_pct / 100.0
             px = last.close * (1 + pen) if pos.side == "SHORT" else last.close * (1 - pen)
             trades.append(_make_trade(strategy, day, pos, len(bars) - 1, last.time, px, "漲跌停鎖死無法平倉（估計）", cfg))
         else:
             last_slip = 0.0 if last.time >= "13:30" else slip
-            px = apply_slippage(last.close, last_slip, -1 if pos.side == "LONG" else +1)
+            px = apply_slippage(last.close, last_slip, -1 if pos.side == "LONG" else +1, symbol=day.symbol)
             trades.append(_make_trade(strategy, day, pos, len(bars) - 1, last.time, px, "收盤強制平倉", cfg))
     return trades
 

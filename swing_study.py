@@ -194,7 +194,7 @@ def build_adjusted_daily(
 
 def is_limit_up_close(b: DailyBar) -> bool:
     """收盤鎖在漲停價（13:30 集合競價排隊幾乎不可能買到，進場濾網必須排除）。"""
-    return b.prev_ref > 0 and b.close >= round_to_tick(b.prev_ref * 1.10, "down") - 1e-6
+    return b.prev_ref > 0 and b.close >= round_to_tick(b.prev_ref * 1.10, "down", symbol=b.symbol) - 1e-6
 
 
 def _equity_metrics(daily_rets: Sequence[Tuple[str, float]]) -> Dict[str, float]:
@@ -260,7 +260,9 @@ def _make_trade(
     slip_cost = 0.0
     if slip_ticks_rt > 0 and p_in_raw > 0:
         half = slip_ticks_rt / 2.0
-        slip_pct = (half * tick_size(p_in_raw) / p_in_raw) + (half * tick_size(p_out_raw) / max(p_out_raw, 0.01))
+        slip_pct = (half * tick_size(p_in_raw, symbol=b_in.symbol) / p_in_raw) + (
+            half * tick_size(p_out_raw, symbol=b_out.symbol) / max(p_out_raw, 0.01)
+        )
         slip_cost = notional * slip_pct
     net_pnl = notional * gross_ret - comm - tax - slip_cost
     return SwingTrade(

@@ -85,11 +85,9 @@ class Trip:
 # ---------------------------------------------------------------------------
 
 
-def tick_size(price: float) -> float:
-    for upper, tick in ((10.0, 0.01), (50.0, 0.05), (100.0, 0.10), (500.0, 0.50), (1000.0, 1.00)):
-        if price < upper:
-            return tick
-    return 5.00
+def tick_size(price: float, symbol: Optional[str] = None) -> float:
+    from tw_market import tick_size as _market_tick_size
+    return _market_tick_size(price, symbol=symbol)
 
 
 def is_etf(symbol: str) -> bool:
@@ -211,7 +209,7 @@ def align_signal(trip: Trip, signals: Sequence[Dict[str, str]], *, window_min: i
     trip.signal_price = close
     diff = (trip.entry_avg - close) * trip.sign
     trip.slip_pct = diff / close * 100.0
-    trip.slip_ticks = diff / tick_size(close)
+    trip.slip_ticks = diff / tick_size(close, symbol=trip.symbol)
     return trip
 
 

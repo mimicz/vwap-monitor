@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
+from typing import Optional
 
 # 台股上市櫃股票升降單位（價格區間上限, tick）
 _TICK_TABLE = (
@@ -22,20 +24,37 @@ _TICK_TABLE = (
     (float("inf"), 5.00),
 )
 
+# TWSE/TPEx 受益憑證（ETF／主動式 ETF／槓反 ETF／債券 ETF）官方升降單位：
+# 未滿 50 元為 0.01 元，50 元以上一律 0.05 元（《受益憑證買賣辦法》第 7 條）
+_ETF_TICK_TABLE = (
+    (50.0, 0.01),
+    (float("inf"), 0.05),
+)
 
-def tick_size(price: float) -> float:
-    """回傳該價位的升降單位。"""
-    for upper, tick in _TICK_TABLE:
+_ETF_CODE_RE = re.compile(r"00[0-9]{2,4}[A-Z]?")
+
+
+def is_etf_symbol(symbol: Optional[str]) -> bool:
+    """判斷是否為台股 ETF 代號（含主動式 A、槓反 L/R、債券 B）。"""
+    if not symbol:
+        return False
+    return bool(_ETF_CODE_RE.fullmatch(symbol.strip().upper()))
+
+
+def tick_size(price: float, symbol: Optional[str] = None) -> float:
+    """回傳該價位的升降單位；傳入 ETF 代號時改用 ETF 官方檔位（<50: 0.01、≥50: 0.05）。"""
+    table = _ETF_TICK_TABLE if is_etf_symbol(symbol) else _TICK_TABLE
+    for upper, tick in table:
         if price < upper:
             return tick
-    return 5.00
+    return table[-1][1]
 
 
-def round_to_tick(price: float, mode: str = "nearest") -> float:
+def round_to_tick(price: float, mode: str = "nearest", symbol: Optional[str] = None) -> float:
     """將價格進位到合法檔位。mode: nearest / up / down。"""
     if price <= 0:
         return 0.0
-    tick = tick_size(price)
+    tick = tick_size(price, symbol=symbol)
     steps = round(price / tick, 8)
     if mode == "up":
         steps = math.ceil(steps)
@@ -46,14 +65,19 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
     return round(steps * tick, 2)
 
 
-def apply_slippage(price: float, ticks: float, adverse_direction: int) -> float:
+def apply_slippage(
+    price: float,
+    ticks: float,
+    adverse_direction: int,
+    symbol: Optional[str] = None,
+) -> float:
     """
     依檔位加上滑價。adverse_direction=+1 代表成交價變高（買進吃虧），-1 代表成交價變低（賣出吃虧）。
     ticks 可為小數（例如 0.5 代表平均吃半檔價差）。
     """
     if ticks <= 0 or price <= 0:
         return price
-    return round(price + adverse_direction * ticks * tick_size(price), 4)
+    return round(price + adverse_direction * ticks * tick_size(price, symbol=symbol), 4)
 
 
 @dataclass

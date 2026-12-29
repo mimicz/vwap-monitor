@@ -64,6 +64,7 @@ class ExitContext:
     prev_close: float = 0.0                         # 昨收（噪音邊界錨點：做多取開盤與昨收較高者）
     cost_pct: float = 0.0                           # 來回成本比例（例如 0.0023），保本價會涵蓋它
     noise_baseline: Optional[Dict[str, float]] = None  # 前 14 日各時點 |收盤/開盤 − 1| 的平均（小數）
+    symbol: Optional[str] = None                    # 標的代號（傳入 ETF 代號時使用 ETF 官方升降單位）
 
 
 @dataclass
@@ -84,15 +85,21 @@ def _sign(side: str) -> int:
     return 1 if side == "LONG" else -1
 
 
-def enforce_min_stop(side: str, entry_price: float, stop: Optional[float], min_ticks: float) -> Optional[float]:
+def enforce_min_stop(
+    side: str,
+    entry_price: float,
+    stop: Optional[float],
+    min_ticks: float,
+    symbol: Optional[str] = None,
+) -> Optional[float]:
     """停損距離不足 min_ticks 檔時往外推。"""
     if stop is None or min_ticks <= 0:
         return stop
-    need = min_ticks * tick_size(entry_price)
+    need = min_ticks * tick_size(entry_price, symbol=symbol)
     if side == "LONG" and entry_price - stop < need:
-        return round_to_tick(entry_price - need, "down")
+        return round_to_tick(entry_price - need, "down", symbol=symbol)
     if side == "SHORT" and stop - entry_price < need:
-        return round_to_tick(entry_price + need, "up")
+        return round_to_tick(entry_price + need, "up", symbol=symbol)
     return stop
 
 
@@ -101,34 +108,44 @@ def initial_stop_price(profile: ExitProfile, side: str, entry_price: float,
     """依設定算出初始停損價（已進位到合法檔位、且至少 min_stop_ticks 檔）。"""
     s = _sign(side)
     if profile.init_stop == "strategy":
-        return enforce_min_stop(side, entry_price, strategy_stop, profile.min_stop_ticks)
+        return enforce_min_stop(side, entry_price, strategy_stop, profile.min_stop_ticks, symbol=ctx.symbol)
     if profile.init_stop == "none":
         return None
     if profile.init_stop == "atr":
         if not ctx.daily_atr:
             return strategy_stop
-        dist = max(profile.init_stop_value * ctx.daily_atr, tick_size(entry_price))
+        dist = max(profile.init_stop_value * ctx.daily_atr, tick_size(entry_price, symbol=ctx.symbol))
     elif profile.init_stop == "pct":
         dist = entry_price * profile.init_stop_value / 100.0
     else:
         raise ValueError(f"未知初始停損模式：{profile.init_stop}")
     raw = entry_price - s * dist
-    return enforce_min_stop(side, entry_price, round_to_tick(raw, "down" if side == "LONG" else "up"),
-                            profile.min_stop_ticks)
+    return enforce_min_stop(
+        side,
+        entry_price,
+        round_to_tick(raw, "down" if side == "LONG" else "up", symbol=ctx.symbol),
+        profile.min_stop_ticks,
+        symbol=ctx.symbol,
+    )
 
 
-def target_price(profile: ExitProfile, side: str, entry_price: float,
-                 init_stop: Optional[float]) -> Optional[float]:
+def target_price(
+    profile: ExitProfile,
+    side: str,
+    entry_price: float,
+    init_stop: Optional[float],
+    symbol: Optional[str] = None,
+) -> Optional[float]:
     if profile.target_pct is not None:
         raw = entry_price * (1 + _sign(side) * profile.target_pct / 100.0)
-        return round_to_tick(raw, "up" if side == "LONG" else "down")
+        return round_to_tick(raw, "up" if side == "LONG" else "down", symbol=symbol)
     if profile.target_r is None or init_stop is None:
         return None
     risk = abs(entry_price - init_stop)
     if risk <= 0:
         return None
     raw = entry_price + _sign(side) * profile.target_r * risk
-    return round_to_tick(raw, "up" if side == "LONG" else "down")
+    return round_to_tick(raw, "up" if side == "LONG" else "down", symbol=symbol)
 
 
 def intraday_atr(candles: Sequence, i: int, n: int) -> float:
@@ -193,7 +210,7 @@ class ExitTracker:
         self.entry_index = entry_index
         self.ctx = ctx or ExitContext()
         r = abs(entry_price - init_stop) if init_stop is not None else entry_price * 0.01
-        self.risk = max(r, tick_size(entry_price))
+        self.risk = max(r, tick_size(entry_price, symbol=self.ctx.symbol))
         self.stop = init_stop
         self.best = entry_price
         self.mfe_r = 0.0
@@ -212,9 +229,10 @@ class ExitTracker:
         self.mfe_r = max(self.mfe_r, (self.best - self.entry_price) * s / self.risk)
 
         if p.breakeven_r is not None and self.mfe_r >= p.breakeven_r:
-            buf = max(p.breakeven_buffer_ticks * tick_size(self.entry_price), self.entry_price * self.ctx.cost_pct)
+            buf = max(p.breakeven_buffer_ticks * tick_size(self.entry_price, symbol=self.ctx.symbol),
+                      self.entry_price * self.ctx.cost_pct)
             be = self.entry_price + s * buf
-            be = round_to_tick(be, "up" if side == "LONG" else "down")
+            be = round_to_tick(be, "up" if side == "LONG" else "down", symbol=self.ctx.symbol)
             new = _better(side, self.stop, be)
             if new != self.stop and not self.be_done:
                 self.notes.append(f"{c.time} 停損移到保本 {be:.2f}")
@@ -225,13 +243,14 @@ class ExitTracker:
             atr = intraday_atr(candles, j, p.trail_atr_bars)
             if atr > 0:
                 ch = self.best - s * p.trail_atr_mult * atr
-                ch = round_to_tick(ch, "down" if side == "LONG" else "up")
+                ch = round_to_tick(ch, "down" if side == "LONG" else "up", symbol=self.ctx.symbol)
                 self.stop = _better(side, self.stop, ch)
 
         if p.trail_vwap and getattr(c, "vwap", 0) > 0:
             on_good_side = c.close > c.vwap if side == "LONG" else c.close < c.vwap
             if on_good_side:
-                vs = round_to_tick(c.vwap - s * tick_size(c.vwap), "down" if side == "LONG" else "up")
+                vs = round_to_tick(c.vwap - s * tick_size(c.vwap, symbol=self.ctx.symbol),
+                                   "down" if side == "LONG" else "up", symbol=self.ctx.symbol)
                 self.stop = _better(side, self.stop, vs)
 
     def state(self, candles: Sequence, i: int) -> ExitState:
@@ -259,11 +278,11 @@ class ExitTracker:
         notes = list(self.notes)
         if self.stop is not None and self.init_stop is not None and self.stop != self.init_stop:
             notes.append(f"目前停損 {self.stop:.2f}（原 {self.init_stop:.2f}）")
-        tgt = target_price(p, side, self.entry_price, self.init_stop)
+        tgt = target_price(p, side, self.entry_price, self.init_stop, symbol=self.ctx.symbol)
         disaster = None
         if p.stop_on_close:
             raw = self.entry_price - self.s * p.disaster_mult * self.risk
-            disaster = round_to_tick(raw, "down" if side == "LONG" else "up")
+            disaster = round_to_tick(raw, "down" if side == "LONG" else "up", symbol=self.ctx.symbol)
         return ExitState(stop=self.stop, target=tgt, close_exit=close_exit,
                          risk_per_share=self.risk, mfe_r=round(self.mfe_r, 3), notes=notes,
                          disaster_stop=disaster)

@@ -11,7 +11,7 @@ from pathlib import Path
 from bt2_engine import DayData, EngineConfig, EntryIntent, Strategy, UniverseFilter, load_universe, run_day, tag_top_rvol
 from bt2_exit_strategies import ExitWrappedStrategy, run_exit, run_scale_out
 from bt2_strategies import OrbStrategy, VwapCoreStrategy
-from exit_rules import PRESETS, ExitContext, ExitProfile, ExitTracker, evaluate_exit
+from exit_rules import PRESETS, ExitContext, ExitProfile, ExitTracker, evaluate_exit, initial_stop_price
 from make_synthetic_data import generate
 from strategy_core import Candle, compute_vwap_and_bands
 from tw_market import CostModel
@@ -71,6 +71,21 @@ class TestExitRules(unittest.TestCase):
         st = evaluate_exit(ExitProfile("t2", target_r=2.0), side="LONG", entry_price=30.0, init_stop=29.8,
                            candles=UP, entry_index=1, i=1)
         self.assertAlmostEqual(st.target, 30.40)
+
+    def test_etf_context_uses_etf_tick_size(self):
+        etf_bars = bars([
+            ("09:00", 11.29, 11.35, 11.28, 11.32, 100),
+            ("09:05", 11.32, 11.36, 11.30, 11.34, 100),
+        ])
+        ctx_etf = ExitContext(symbol="00991A")
+        p = ExitProfile("tp", init_stop="pct", init_stop_value=0.5, min_stop_ticks=3.0, target_r=2.0)
+        sl_etf = initial_stop_price(p, "LONG", 11.29, None, ctx_etf)
+        self.assertAlmostEqual(sl_etf, 11.23)   # 0.01 ETF tick，不是股票 0.05
+        st = evaluate_exit(p, side="LONG", entry_price=11.29, init_stop=sl_etf,
+                           candles=etf_bars, entry_index=0, i=1, ctx=ctx_etf)
+        self.assertAlmostEqual(st.target, 11.41) # 11.29 + 2 * 0.06 = 11.41（合法 0.01 ETF 檔位）
+        sl_50 = initial_stop_price(p, "LONG", 90.00, None, ExitContext(symbol="0050"))
+        self.assertAlmostEqual(sl_50, 89.55)    # 0.05 ETF tick，不是股票 0.10
 
     def test_atr_init_stop_in_engine(self):
         class One(Strategy):

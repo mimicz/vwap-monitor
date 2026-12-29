@@ -237,7 +237,7 @@ def simulate_vwap_limit_day(
     for i, bar in enumerate(bars):
         # (a) 執行上一根決定的收盤出場
         if pos is not None and pending_exit is not None:
-            px = apply_slippage(bar.open, slip, -1)
+            px = apply_slippage(bar.open, slip, -1, symbol=day.symbol)
             return [_build_limit_trade(strategy_name, day, pos, i, bar.time, px, pending_exit, cfg)]
 
         # (b) 檢查限價買單成交（嚴格穿價 1 檔）
@@ -245,11 +245,11 @@ def simulate_vwap_limit_day(
             if i > pending_expire_idx or bar.time >= "13:00":
                 pending_limit = None
             else:
-                buf = tick_size(pending_limit)
+                buf = tick_size(pending_limit, symbol=day.symbol)
                 if bar.low <= pending_limit - buf + 1e-9:
                     fill = min(pending_limit, bar.open) if bar.open < pending_limit else pending_limit
                     sl_pct = 1.5 if exit_mode == "sl_1.5" else (1.0 if exit_mode == "sl_1.0" else None)
-                    sl = round_to_tick(fill * (1.0 - sl_pct / 100.0), "down") if sl_pct else None
+                    sl = round_to_tick(fill * (1.0 - sl_pct / 100.0), "down", symbol=day.symbol) if sl_pct else None
                     pos = {
                         "entry_idx": i, "entry_time": bar.time, "entry_price": fill,
                         "sig_time": bars[sig_idx].time, "shares": _shares(fill),
@@ -266,7 +266,7 @@ def simulate_vwap_limit_day(
             if pos["sl"] is not None and bar.low <= pos["sl"]:
                 gapped = pos["entry_idx"] < i
                 raw = min(pos["sl"], bar.open) if gapped else pos["sl"]
-                px = apply_slippage(raw, slip, -1)
+                px = apply_slippage(raw, slip, -1, symbol=day.symbol)
                 return [_build_limit_trade(strategy_name, day, pos, i, bar.time, px, "盤中停損", cfg)]
 
         # (d) 13:30 收盤集合競價出場 或 收盤破 VWAP 出場
@@ -288,9 +288,9 @@ def simulate_vwap_limit_day(
             and bar.close > bar.vwap
             and running_high > early_high
         ):
-            lim = round_to_tick(bar.vwap, "down")
+            lim = round_to_tick(bar.vwap, "down", symbol=day.symbol)
             # 只有當掛單價低於目前收盤至少 1 檔才掛限價低接
-            if lim <= bar.close - tick_size(bar.close) + 1e-9:
+            if lim <= bar.close - tick_size(bar.close, symbol=day.symbol) + 1e-9:
                 pending_limit = lim
                 pending_expire_idx = i + max_wait_bars
                 sig_idx = i
@@ -298,7 +298,7 @@ def simulate_vwap_limit_day(
     if pos is not None:
         last = bars[-1]
         last_slip = 0.0 if last.time >= "13:30" else slip
-        px = apply_slippage(last.close, last_slip, -1)
+        px = apply_slippage(last.close, last_slip, -1, symbol=day.symbol)
         return [_build_limit_trade(strategy_name, day, pos, len(bars) - 1, last.time, px, "收盤強制平倉", cfg)]
     return []
 
@@ -347,19 +347,19 @@ def _bb_random_timing(
             if not cands:
                 continue
             ei = rng.choice(cands)
-            ep = apply_slippage(bars[ei].open, slip, +1)
+            ep = apply_slippage(bars[ei].open, slip, +1, symbol=day.symbol)
             sh = max(1, int(cfg.notional // (ep * 1000))) * 1000
             sl_pct = 1.5 if exit_mode == "sl_1.5" else (1.0 if exit_mode == "sl_1.0" else None)
-            sl = round_to_tick(ep * (1.0 - sl_pct / 100.0), "down") if sl_pct else None
+            sl = round_to_tick(ep * (1.0 - sl_pct / 100.0), "down", symbol=day.symbol) if sl_pct else None
             exit_px = None
             pending_exit = False
             for j in range(ei, len(bars)):
                 b = bars[j]
                 if pending_exit:
-                    exit_px = apply_slippage(b.open, slip, -1)
+                    exit_px = apply_slippage(b.open, slip, -1, symbol=day.symbol)
                     break
                 if sl is not None and b.low <= sl:
-                    exit_px = apply_slippage(min(sl, b.open) if j > ei else sl, slip, -1)
+                    exit_px = apply_slippage(min(sl, b.open) if j > ei else sl, slip, -1, symbol=day.symbol)
                     break
                 if b.time >= "13:30":
                     exit_px = b.close

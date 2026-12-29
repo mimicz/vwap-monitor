@@ -47,6 +47,31 @@ class TestCosts(unittest.TestCase):
         self.assertEqual(round_to_tick(30.03, "down"), 30.00)
         self.assertAlmostEqual(apply_slippage(30.0, 1, +1), 30.05)
         self.assertAlmostEqual(apply_slippage(30.0, 1, -1), 29.95)
+        # ETF 官方升降單位：未滿 50 元 0.01、50 元以上 0.05
+        self.assertEqual(tick_size(11.29, symbol="00991A"), 0.01)
+        self.assertEqual(tick_size(23.79, symbol="00631L"), 0.01)
+        self.assertEqual(tick_size(49.99, symbol="0056"), 0.01)
+        self.assertEqual(tick_size(50.00, symbol="0050"), 0.05)
+        self.assertEqual(tick_size(190.0, symbol="0050"), 0.05)
+        self.assertEqual(round_to_tick(90.03, "up", symbol="0050"), 90.05)
+        self.assertAlmostEqual(apply_slippage(11.29, 1, +1, symbol="00991A"), 11.30)
+        self.assertAlmostEqual(apply_slippage(90.00, 1, -1, symbol="0050"), 89.95)
+
+    def test_etf_engine_uses_etf_tick_size(self):
+        cfg = EngineConfig(notional=190_000, cost=CostModel(slippage_ticks=1.0), time_exit="13:30")
+        rows = [("09:20", 11.29, 11.30, 11.28, 11.29, 100),
+                ("09:25", 11.29, 11.35, 11.29, 11.34, 100),
+                ("13:30", 11.34, 11.35, 11.33, 11.34, 100)]
+        day = DayData(symbol="00991A", date="2026-12-29", ref_price=11.00, candles=_bars(rows))
+        trades = run_day(OneShot(0, EntryIntent(side="LONG", label="t")), day, cfg)
+        self.assertEqual(len(trades), 1)
+        self.assertAlmostEqual(trades[0].entry_price, 11.30)   # +1 ETF tick (0.01), 不是股票 0.05
+        rows50 = [("09:20", 90.00, 90.05, 89.95, 90.00, 100),
+                  ("09:25", 90.00, 90.10, 90.00, 90.05, 100),
+                  ("13:30", 90.05, 90.10, 90.00, 90.05, 100)]
+        day50 = DayData(symbol="0050", date="2026-12-29", ref_price=89.00, candles=_bars(rows50))
+        trades50 = run_day(OneShot(0, EntryIntent(side="LONG", label="t")), day50, cfg)
+        self.assertAlmostEqual(trades50[0].entry_price, 90.05) # +1 ETF tick (0.05), 不是股票 0.10
 
     def test_round_trip_cost(self):
         cm = CostModel(commission_discount=0.28)

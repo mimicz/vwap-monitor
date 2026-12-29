@@ -103,11 +103,11 @@ def evaluate_manual_exit(
     e_idx = _entry_index(candles, getattr(mp, "entry_time", None), key) + 1
 
     daily = _daily_range(mp.symbol, ref_price)
-    ctx = ExitContext(daily_atr=daily, day_open=open_price, prev_close=ref_price, cost_pct=COST_PCT)
+    ctx = ExitContext(daily_atr=daily, day_open=open_price, prev_close=ref_price, cost_pct=COST_PCT, symbol=mp.symbol)
 
     user_stop = getattr(mp, "init_stop", None)
     if user_stop:
-        init_stop = enforce_min_stop(side, entry, float(user_stop), prof.min_stop_ticks)
+        init_stop = enforce_min_stop(side, entry, float(user_stop), prof.min_stop_ticks, symbol=mp.symbol)
     elif prof.init_stop in ("atr", "pct"):
         init_stop = initial_stop_price(prof, side, entry, None, ctx)
     else:
@@ -120,7 +120,7 @@ def evaluate_manual_exit(
     if i < e_idx:   # 還在成交那根：只提醒初始停損
         if key not in _LAST_STOP_NOTIFIED and init_stop is not None:
             _LAST_STOP_NOTIFIED[key] = init_stop
-            tgt0 = target_price(prof, side, entry, init_stop)
+            tgt0 = target_price(prof, side, entry, init_stop, symbol=mp.symbol)
             tgt_txt = f"｜停利 {tgt0:.2f}" if tgt0 is not None else "｜不設停利，抱到出場條件成立"
             return None, (f"出場規則 {ACTIVE_PROFILE}：初始停損 {init_stop:.2f}{tgt_txt}\n"
                           f"建議在券商掛停損條件單，避免來不及手動停損。")
@@ -132,11 +132,11 @@ def evaluate_manual_exit(
                                 candles=candles, entry_index=e_idx, i=i - 1, ctx=ctx)
         stop_for_bar, tgt, disaster = prev_st.stop, prev_st.target, prev_st.disaster_stop
     else:
-        stop_for_bar, tgt = init_stop, target_price(prof, side, entry, init_stop)
+        stop_for_bar, tgt = init_stop, target_price(prof, side, entry, init_stop, symbol=mp.symbol)
         disaster = None
         if prof.stop_on_close and init_stop is not None:
             raw = entry - s * prof.disaster_mult * abs(entry - init_stop)
-            disaster = round_to_tick(raw, "down" if side == "LONG" else "up")
+            disaster = round_to_tick(raw, "down" if side == "LONG" else "up", symbol=mp.symbol)
 
     intrabar_stop = disaster if prof.stop_on_close else stop_for_bar
     if intrabar_stop is not None and ((side == "LONG" and curr.low <= intrabar_stop) or

@@ -26,6 +26,7 @@ def exit_context(day: DayData, cfg: Optional[EngineConfig] = None) -> ExitContex
         prev_close=day.ref_price,
         noise_baseline=day.noise_baseline,
         cost_pct=cfg.cost.round_trip_rate() if cfg is not None else 0.0,
+        symbol=day.symbol,
     )
 
 

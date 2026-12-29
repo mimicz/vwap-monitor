@@ -69,8 +69,8 @@ class GapFadeStrategy(Strategy):
         side = "SHORT" if self.direction == "up" else "LONG"
         sl = None
         if self.stop_pct:
-            sl = (round_to_tick(o * (1 + self.stop_pct), "up") if side == "SHORT"
-                  else round_to_tick(o * (1 - self.stop_pct), "down"))
+            sl = (round_to_tick(o * (1 + self.stop_pct), "up", symbol=day.symbol) if side == "SHORT"
+                  else round_to_tick(o * (1 - self.stop_pct), "down", symbol=day.symbol))
         word = "大漲做空" if side == "SHORT" else "大跌做多"
         return EntryIntent(side=side, label=f"跳空{word}≥{self.min_gap * 100:g}%", stop_loss=sl,
                            entry_slip_ticks=self.entry_slip_ticks)

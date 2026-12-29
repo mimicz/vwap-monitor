@@ -125,6 +125,13 @@ class TestSignalAlignment(unittest.TestCase):
         self.assertAlmostEqual(t.slip_ticks, 1.0)
         self.assertGreater(t.slip_pct, 0)
 
+    def test_etf_slippage_uses_etf_tick_size(self):
+        trips, _ = rc.build_trips([F("2026-12-29", "09:25:49.582", "00991A", "Buy", 11.30, 1000),
+                                   F("2026-12-29", "10:54:05.364", "00991A", "Sell", 11.41, 1000)])
+        t = rc.align_signal(trips[0], [S("2026-12-29 09:25:11", "00991A", "LONG", "A級｜出量突破早盤高點", 11.29)],
+                            window_min=30)
+        self.assertAlmostEqual(t.slip_ticks, 1.0)
+
     def test_category(self):
         self.assertEqual(rc.signal_category("2026-12-01", "", "2026-12-07"), "推播紀錄之前")
         self.assertEqual(rc.signal_category("2026-12-08", "", "2026-12-07"), "無對應推播")
