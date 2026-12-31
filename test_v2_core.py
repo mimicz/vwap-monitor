@@ -573,15 +573,15 @@ class TestV2StrategyAndRvol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             pf = Path(tmpdir) / "positions.txt"
             pf.write_text(
-                "# 註解行\n2409,SHORT,22.30,1\n2324,多,24.40,4 # 中文別名與行尾註解\nbad_line\n",
+                "# 註解行\n2409,SHORT,22.30,1000\n2324,多,24.40,4000 # 中文別名與行尾註解\nbad_line\n",
                 encoding="utf-8",
             )
             loaded = load_positions_file(pf)
             self.assertEqual(
                 loaded,
                 [
-                    ManualPosition("2409", "SHORT", 22.30, 1),
-                    ManualPosition("2324", "LONG", 24.40, 4),
+                    ManualPosition("2409", "SHORT", 22.30, 1000),
+                    ManualPosition("2324", "LONG", 24.40, 4000),
                 ],
             )
             m0 = pf.stat().st_mtime_ns
@@ -590,13 +590,13 @@ class TestV2StrategyAndRvol(unittest.TestCase):
             self.assertEqual(pos1, loaded)
 
             # 更新檔案 -> 熱重載偵測到變更
-            pf.write_text("2324,LONG,24.40,4\n", encoding="utf-8")
+            pf.write_text("2324,LONG,24.40,4000\n", encoding="utf-8")
             os.utime(pf, ns=(m1 + 1_000_000, m1 + 1_000_000))
             pos2, ch2, _ = sync_positions_if_updated(pos1, pf, last_mtime_ns=m1, logger=logger)
             self.assertTrue(ch2)
-            self.assertEqual(pos2, [ManualPosition("2324", "LONG", 24.40, 4)])
+            self.assertEqual(pos2, [ManualPosition("2324", "LONG", 24.40, 4000)])
 
-        # 1. 還原今日仁寶 (2324) 在 VWAP 24.45 下方以 24.40 買進 4 張：
+        # 1. 還原今日仁寶 (2324) 在 VWAP 24.45 下方以 24.40 買進 4,000 股：
         #    收 24.40 持平時不誤觸停損；收 24.30 跌破成本且在 VWAP 下方時觸發「多單停損賣出」並算出 -400 元
         bars_flat = [
             Candle("2026-12-11T09:00:00.000+08:00", 24.5, 24.6, 24.35, 24.45, 1000, average=24.46),
@@ -606,7 +606,7 @@ class TestV2StrategyAndRvol(unittest.TestCase):
             Candle("2026-12-11T11:40:00.000+08:00", 24.40, 24.45, 24.35, 24.40, 1000, average=24.45),
         ]
         compute_vwap_and_bands(bars_flat)
-        mp_long = [ManualPosition("2324", "LONG", 24.40, 4)]
+        mp_long = [ManualPosition("2324", "LONG", 24.40, 4000)]
         _, ev_hold = evaluate_signals(
             "2324", "仁寶", {"referencePrice": 25.15, "openPrice": 24.5, "avgPrice": 24.45},
             bars_flat, manual_positions=mp_long,
@@ -624,9 +624,10 @@ class TestV2StrategyAndRvol(unittest.TestCase):
         long_exits = [e for e in ev_lstop if e.direction == "LONG_EXIT"]
         self.assertEqual(len(long_exits), 1)
         self.assertIn("-400 元", long_exits[0].message)
+        self.assertIn("4,000 股", long_exits[0].message)
         self.assertIn("多單賣出平倉（停損出場）", long_exits[0].message)
 
-        # 2. 還原今日友達 (2409) 空單 @ 22.30 (1張) -> 11:40 站回 VWAP 22.58 收 22.60 觸發「真實部位空單停損回補」
+        # 2. 還原今日友達 (2409) 空單 @ 22.30 (1,000股) -> 11:40 站回 VWAP 22.58 收 22.60 觸發「真實部位空單停損回補」
         bars_short_stop = [
             Candle("2026-12-11T09:00:00.000+08:00", 22.9, 23.0, 22.5, 22.7, 1000, average=22.65),
             Candle("2026-12-11T09:05:00.000+08:00", 22.7, 22.8, 22.4, 22.6, 1000, average=22.62),
@@ -635,13 +636,14 @@ class TestV2StrategyAndRvol(unittest.TestCase):
             Candle("2026-12-11T11:40:00.000+08:00", 22.45, 22.65, 22.45, 22.60, 1000, average=22.58),
         ]
         compute_vwap_and_bands(bars_short_stop)
-        mp_short = [ManualPosition("2409", "SHORT", 22.30, 1)]
+        mp_short = [ManualPosition("2409", "SHORT", 22.30, 1000)]
         _, ev_sstop = evaluate_signals(
             "2409", "友達", {"referencePrice": 24.05, "openPrice": 22.9, "avgPrice": 22.58},
             bars_short_stop, manual_positions=mp_short,
         )
         self.assertEqual([e.direction for e in ev_sstop], ["SHORT_COVER"])
         self.assertIn("-300 元", ev_sstop[0].message)
+        self.assertIn("1,000 股", ev_sstop[0].message)
         self.assertIn("空單買進回補（停損出場）", ev_sstop[0].message)
 
         # 3. 同一部位已通知過 (key 在 notified_manual_keys) -> 不再重複洗版

@@ -69,6 +69,7 @@ from closing_auction_advisor import (
     load_auction_model,
     score_symbol_auction,
 )
+from fetch_fills_fubon import fill_to_row, pick_stock_account
 from telegram_notify import is_telegram_notify_enabled, send_telegram_message
 import monitor_exit_bridge as exit_bridge
 from windows_notify import send_windows_notification
@@ -77,6 +78,8 @@ TZ_TAIPEI = ZoneInfo("Asia/Taipei")
 LINE_PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
 LOGS_DIR = Path(__file__).resolve().parent / "logs"
 DEFAULT_POSITIONS_PATH = Path(__file__).resolve().parent / "positions.txt"
+AUTO_SYNC_BEGIN = "# === AUTO-SYNC BEGIN (當日成交自動同步，請勿手動修改此區塊內) ==="
+AUTO_SYNC_END = "# === AUTO-SYNC END ==="
 
 T = TypeVar("T")
 
@@ -160,7 +163,7 @@ class ManualPosition:
     symbol: str
     side: str               # "LONG" | "SHORT"
     entry_price: float
-    lots: int = 1
+    shares: int = 1000      # 單位：股（含零股）
     entry_time: Optional[str] = None      # 選填：進場時間 HH:MM（給移動停損算進場後最高／最低價）
     init_stop: Optional[float] = None     # 選填：初始停損價
 
@@ -168,73 +171,307 @@ class ManualPosition:
         return (self.symbol, self.side, round(self.entry_price, 4))
 
 
+_SIDE_ALIAS = {
+    "LONG": "LONG",
+    "BUY": "LONG",
+    "L": "LONG",
+    "多": "LONG",
+    "買": "LONG",
+    "買進": "LONG",
+    "SHORT": "SHORT",
+    "SELL": "SHORT",
+    "S": "SHORT",
+    "空": "SHORT",
+    "賣": "SHORT",
+    "賣出": "SHORT",
+    "放空": "SHORT",
+}
+
+
+def _parse_position_line(raw: str) -> Optional[ManualPosition]:
+    """解析單行 positions.txt（單位：股）；空白、註解或格式不完整時回傳 None。"""
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        return None
+    parts = [p.strip() for p in line.replace("，", ",").replace("\t", ",").split(",") if p.strip()]
+    if len(parts) < 3:
+        return None
+    sym = parts[0].upper()
+    side = _SIDE_ALIAS.get(parts[1].upper()) or _SIDE_ALIAS.get(parts[1])
+    if not side:
+        return None
+    try:
+        entry_price = float(parts[2])
+    except ValueError:
+        return None
+    if entry_price <= 0:
+        return None
+    shares = 1000
+    if len(parts) >= 4:
+        try:
+            shares = max(1, int(float(parts[3])))
+        except ValueError:
+            shares = 1000
+    entry_time: Optional[str] = None
+    if len(parts) >= 5 and len(parts[4]) >= 4 and ":" in parts[4]:
+        entry_time = parts[4].zfill(5)[:5]
+    init_stop: Optional[float] = None
+    if len(parts) >= 6:
+        try:
+            init_stop = float(parts[5]) if float(parts[5]) > 0 else None
+        except ValueError:
+            init_stop = None
+    return ManualPosition(
+        symbol=sym,
+        side=side,
+        entry_price=entry_price,
+        shares=shares,
+        entry_time=entry_time,
+        init_stop=init_stop,
+    )
+
+
 def load_positions_file(path: Path = DEFAULT_POSITIONS_PATH) -> List[ManualPosition]:
     """
     讀取真實成交部位追蹤檔（positions.txt）。
-    格式：代號,方向(LONG/SHORT/多/空),成交均價[,張數[,進場時間HH:MM[,初始停損價]]]
+    格式：代號,方向(LONG/SHORT/多/空),成交均價[,股數[,進場時間HH:MM[,初始停損價]]]
     （後兩欄只有啟用 --exit-profile 時才會用到）
     忽略空白行、# 註解行與格式不完整行（絕不中斷盤中監控）。
     """
     if not path.exists():
         return []
 
-    positions: List[ManualPosition] = []
-    side_alias = {
-        "LONG": "LONG",
-        "BUY": "LONG",
-        "L": "LONG",
-        "多": "LONG",
-        "買": "LONG",
-        "買進": "LONG",
-        "SHORT": "SHORT",
-        "SELL": "SHORT",
-        "S": "SHORT",
-        "空": "SHORT",
-        "賣": "SHORT",
-        "賣出": "SHORT",
-        "放空": "SHORT",
-    }
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return []
 
+    positions: List[ManualPosition] = []
     for raw in lines:
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        parts = [p.strip() for p in line.replace("，", ",").replace("\t", ",").split(",") if p.strip()]
-        if len(parts) < 3:
-            continue
-        sym = parts[0].upper()
-        side = side_alias.get(parts[1].upper()) or side_alias.get(parts[1])
-        if not side:
-            continue
-        try:
-            entry_price = float(parts[2])
-        except ValueError:
-            continue
-        if entry_price <= 0:
-            continue
-        lots = 1
-        if len(parts) >= 4:
-            try:
-                lots = max(1, int(float(parts[3])))
-            except ValueError:
-                lots = 1
-        entry_time: Optional[str] = None
-        if len(parts) >= 5 and len(parts[4]) >= 4 and ":" in parts[4]:
-            entry_time = parts[4].zfill(5)[:5]
-        init_stop: Optional[float] = None
-        if len(parts) >= 6:
-            try:
-                init_stop = float(parts[5]) if float(parts[5]) > 0 else None
-            except ValueError:
-                init_stop = None
-        positions.append(ManualPosition(symbol=sym, side=side, entry_price=entry_price, lots=lots,
-                                        entry_time=entry_time, init_stop=init_stop))
-
+        pos = _parse_position_line(raw)
+        if pos is not None:
+            positions.append(pos)
     return positions
+
+
+def compute_open_positions_from_today_fills(
+    fills: Sequence[Dict[str, Any]],
+    *,
+    today_str: str,
+) -> Tuple[List[ManualPosition], Set[Tuple[str, str]], List[Tuple[str, int]]]:
+    """
+    由「當日」成交明細（單位：股）以 FIFO 配對計算尚未平倉部位：
+      - 僅採計 date == today_str 的紀錄（當天沒有交易的不寫入）
+      - 未平倉買進 -> LONG；未平倉現沖（DayTrade）賣出 -> SHORT
+      - 未平倉現股（Stock）單獨賣出疑似賣出既有庫存，略過並回報於 skipped_stock_sells
+    回傳：(open_positions, closed_sides_today, skipped_stock_sells)
+    """
+    today_rows = [r for r in fills if str(r.get("date", "")).strip() == today_str]
+    today_rows.sort(
+        key=lambda r: (
+            str(r.get("filled_time", "")),
+            str(r.get("filled_no", "")),
+            str(r.get("order_no", "")),
+        )
+    )
+
+    by_sym: Dict[str, List[Dict[str, Any]]] = {}
+    for r in today_rows:
+        sym = str(r.get("stock_no", "")).strip().upper()
+        if not sym:
+            continue
+        by_sym.setdefault(sym, []).append(r)
+
+    open_positions: List[ManualPosition] = []
+    closed_sides: Set[Tuple[str, str]] = set()
+    skipped_stock_sells: List[Tuple[str, int]] = []
+
+    for sym in sorted(by_sym):
+        open_longs: List[Dict[str, Any]] = []
+        open_shorts: List[Dict[str, Any]] = []
+        saw_buy = False
+        saw_sell = False
+        saw_dt_sell = False
+
+        for r in by_sym[sym]:
+            side = str(r.get("buy_sell", "")).strip().upper()
+            order_type = str(r.get("order_type", "")).strip()
+            try:
+                qty = int(float(r.get("filled_qty") or 0))
+                price = float(r.get("filled_price") or 0)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0 or price <= 0:
+                continue
+            raw_time = str(r.get("filled_time", "")).strip()
+            hhmm = raw_time[:5] if len(raw_time) >= 5 and ":" in raw_time else None
+
+            if side == "BUY":
+                saw_buy = True
+                rem = qty
+                while rem > 0 and open_shorts:
+                    head = open_shorts[0]
+                    matched = min(rem, head["qty"])
+                    head["qty"] -= matched
+                    rem -= matched
+                    if head["qty"] <= 0:
+                        open_shorts.pop(0)
+                if rem > 0:
+                    open_longs.append({"qty": rem, "price": price, "time": hhmm, "order_type": order_type})
+            elif side == "SELL":
+                saw_sell = True
+                if order_type == "DayTrade":
+                    saw_dt_sell = True
+                rem = qty
+                while rem > 0 and open_longs:
+                    head = open_longs[0]
+                    matched = min(rem, head["qty"])
+                    head["qty"] -= matched
+                    rem -= matched
+                    if head["qty"] <= 0:
+                        open_longs.pop(0)
+                if rem > 0:
+                    open_shorts.append({"qty": rem, "price": price, "time": hhmm, "order_type": order_type})
+
+        if open_longs:
+            total_qty = sum(x["qty"] for x in open_longs)
+            avg_price = round(sum(x["qty"] * x["price"] for x in open_longs) / float(total_qty), 4)
+            entry_time = next((x["time"] for x in open_longs if x.get("time")), None)
+            open_positions.append(
+                ManualPosition(symbol=sym, side="LONG", entry_price=avg_price, shares=total_qty, entry_time=entry_time)
+            )
+        elif saw_buy and saw_sell:
+            closed_sides.add((sym, "LONG"))
+
+        dt_shorts = [x for x in open_shorts if x.get("order_type") == "DayTrade"]
+        non_dt_short_qty = sum(x["qty"] for x in open_shorts if x.get("order_type") != "DayTrade")
+        if non_dt_short_qty > 0:
+            skipped_stock_sells.append((sym, non_dt_short_qty))
+        if dt_shorts:
+            total_qty = sum(x["qty"] for x in dt_shorts)
+            avg_price = round(sum(x["qty"] * x["price"] for x in dt_shorts) / float(total_qty), 4)
+            entry_time = next((x["time"] for x in dt_shorts if x.get("time")), None)
+            open_positions.append(
+                ManualPosition(symbol=sym, side="SHORT", entry_price=avg_price, shares=total_qty, entry_time=entry_time)
+            )
+        elif saw_dt_sell and saw_buy and not open_shorts:
+            closed_sides.add((sym, "SHORT"))
+
+    return open_positions, closed_sides, skipped_stock_sells
+
+
+def sync_positions_file_from_fills(
+    positions_path: Path,
+    open_positions: Sequence[ManualPosition],
+    closed_sides: Set[Tuple[str, str]],
+    *,
+    today_str: str,
+    now_hhmm: str,
+    dry_run: bool = False,
+    logger: Optional[logging.Logger] = None,
+) -> Tuple[bool, List[str]]:
+    """
+    將當日未平倉部位同步至 positions.txt 的 AUTO-SYNC 區塊（單位：股）：
+      - 保留區塊外的註解與手動部位（當天沒有交易的絕不更動）
+      - 若區塊外已有同 (symbol, side) 手動紀錄則不重複寫入；若當日成交確認已全數平倉則自動加 # 註解
+      - 只有內容實際變動才寫檔（原子替換）
+    回傳：(是否有變更, 變更摘要訊息列表)
+    """
+    orig_text = ""
+    if positions_path.exists():
+        try:
+            orig_text = positions_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return False, []
+    orig_lines = orig_text.splitlines()
+
+    outside_lines: List[str] = []
+    had_auto_block = False
+    in_block = False
+    for line in orig_lines:
+        stripped = line.strip()
+        if stripped == AUTO_SYNC_BEGIN:
+            in_block = True
+            had_auto_block = True
+            continue
+        if stripped == AUTO_SYNC_END:
+            in_block = False
+            continue
+        if not in_block:
+            outside_lines.append(line)
+
+    # 檢查區塊外的手動行：記下仍存在的 (symbol, side)，並對確認已平倉者加 # 註解
+    manual_active: Dict[Tuple[str, str], ManualPosition] = {}
+    notes: List[str] = []
+    new_outside: List[str] = []
+    for line in outside_lines:
+        mp = _parse_position_line(line)
+        if mp is None:
+            new_outside.append(line)
+            continue
+        pair = (mp.symbol, mp.side)
+        if pair in closed_sides:
+            new_outside.append(f"# [自動平倉 {today_str} {now_hhmm}] {line}")
+            notes.append(f"手動部位 {mp.symbol}({'多' if mp.side == 'LONG' else '空'}) 當日已平倉，自動加 # 註解")
+            continue
+        manual_active[pair] = mp
+        new_outside.append(line)
+
+    # 組裝 AUTO-SYNC 區塊（跳過區塊外已有的同標的同方向，避免重複推播）
+    auto_entries: List[str] = []
+    for p in open_positions:
+        pair = (p.symbol, p.side)
+        if pair in manual_active:
+            mp = manual_active[pair]
+            if logger is not None and (mp.shares != p.shares or abs(mp.entry_price - p.entry_price) > 0.005):
+                logger.warning(
+                    "[部位同步] %s（%s）區塊外手動紀錄為 @%.2f×%d股，當日未平倉成交為 @%.2f×%d股（不重複寫入，請確認手動行是否需調整）",
+                    p.symbol,
+                    "多" if p.side == "LONG" else "空",
+                    mp.entry_price,
+                    mp.shares,
+                    p.entry_price,
+                    p.shares,
+                )
+            continue
+        side_txt = "long" if p.side == "LONG" else "short"
+        price_txt = f"{p.entry_price:.4f}".rstrip("0").rstrip(".")
+        if p.entry_time:
+            auto_entries.append(f"{p.symbol},{side_txt},{price_txt},{p.shares},{p.entry_time}")
+        else:
+            auto_entries.append(f"{p.symbol},{side_txt},{price_txt},{p.shares}")
+
+    new_lines = list(new_outside)
+    if auto_entries or had_auto_block:
+        while new_lines and not new_lines[-1].strip():
+            new_lines.pop()
+        if new_lines:
+            new_lines.append("")
+        new_lines.append(AUTO_SYNC_BEGIN)
+        new_lines.extend(auto_entries)
+        new_lines.append(AUTO_SYNC_END)
+
+    new_text = "\n".join(new_lines) + ("\n" if new_lines else "")
+    old_norm = "\n".join(orig_lines) + ("\n" if orig_lines else "")
+    if new_text == old_norm:
+        return False, notes
+
+    if auto_entries:
+        notes.append(f"自動同步 {len(auto_entries)} 筆當日未平倉：{', '.join(auto_entries)}")
+    elif had_auto_block:
+        notes.append("清空當日自動同步區塊（目前無當日未平倉部位）")
+
+    if dry_run:
+        if logger is not None:
+            logger.info("[部位同步][dry-run] 預計更新 %s：%s", positions_path.name, "；".join(notes))
+        return True, notes
+
+    tmp_path = positions_path.with_name(f".{positions_path.name}.tmp")
+    tmp_path.write_text(new_text, encoding="utf-8")
+    tmp_path.replace(positions_path)
+    if logger is not None:
+        logger.info("[部位同步] 已更新 %s：%s", positions_path.name, "；".join(notes))
+    return True, notes
 
 
 def sync_positions_if_updated(
@@ -266,7 +503,7 @@ def sync_positions_if_updated(
     changed = loaded != current_positions
     if changed:
         summary = ", ".join(
-            f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f}x{p.lots}張)"
+            f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f}x{p.shares:,}股)"
             for p in loaded
         ) or "（無追蹤中部位）"
         logger.info("[部位追蹤] 偵測到 %s 變更 -> %s", positions_path.name, summary)
@@ -506,12 +743,16 @@ def detect_1m_volume_spike(
     candles: Sequence[Candle],
     *,
     multiplier: float = 5.0,
-    min_volume: float = 50.0,
+    min_volume: float = 300.0,
     min_baseline: float = 10.0,
     baseline_mode: str = "prev5",
+    day_avg_multiplier: float = 3.0,
 ) -> Optional[dict]:
     """
-    偵測最新一根「已收定 1 分 K」是否出現爆量（比前 5 分均量或前 1 分鐘量高 multiplier 倍以上）。
+    偵測最新一根「已收定 1 分 K」是否出現明顯爆量：
+      1. 相對短期：成交量 >= 前 5 分均量（或前 1 分）× multiplier
+      2. 相對當日：成交量 >= 當日先前所有已收定 1 分 K 均量 × day_avg_multiplier（避開冷清期分母太小的假爆量）
+      3. 絕對量能：成交量 >= min_volume 張（預設 300 張）
     僅為純觀察提醒，不改變既有 5 分 K 停損停利策略。
     """
     lookback = 1 if baseline_mode == "prev1" else 5
@@ -531,6 +772,13 @@ def detect_1m_volume_spike(
     vol_ratio = curr.volume / baseline_vol
     if vol_ratio < multiplier:
         return None
+
+    prior_day_bars = candles[:-1]
+    day_avg_vol = sum(b.volume for b in prior_day_bars) / float(len(prior_day_bars))
+    if day_avg_multiplier > 0:
+        if day_avg_vol <= 0 or (curr.volume / day_avg_vol) < day_avg_multiplier:
+            return None
+    day_vol_ratio = (curr.volume / day_avg_vol) if day_avg_vol > 0 else 0.0
 
     day_high = max(b.high for b in candles)
     day_low = min(b.low for b in candles)
@@ -557,6 +805,8 @@ def detect_1m_volume_spike(
         "volume": curr.volume,
         "baseline_vol": baseline_vol,
         "vol_ratio": vol_ratio,
+        "day_avg_vol": day_avg_vol,
+        "day_vol_ratio": day_vol_ratio,
         "bar_dir": bar_dir,
         "bar_ret_pct": bar_ret_pct,
         "pos_in_day": pos_in_day,
@@ -576,9 +826,12 @@ def format_1m_volume_spike_message(
     chg_s = ""
     if ref_price > 0:
         chg_s = f"｜距昨收 {((spike['close'] / ref_price - 1.0) * 100.0):+.2f}%"
+    day_avg_s = ""
+    if spike.get("day_avg_vol", 0) > 0:
+        day_avg_s = f"；當日均量 {spike['day_avg_vol']:,.0f} 張的 {spike['day_vol_ratio']:.1f}x"
     return (
         f"⚠️【1分K爆量觀察｜{spike['bar_time']}】{name}（{symbol}）\n"
-        f"當分成交量：{spike['volume']:,.0f} 張（{base_lbl} {spike['baseline_vol']:,.0f} 張的 {spike['vol_ratio']:.1f}x）\n"
+        f"當分成交量：{spike['volume']:,.0f} 張（{base_lbl} {spike['baseline_vol']:,.0f} 張的 {spike['vol_ratio']:.1f}x{day_avg_s}）\n"
         f"該根 K 棒：{spike['bar_dir']} {spike['open']:.2f} → {spike['close']:.2f}（{spike['bar_ret_pct']:+.2f}%{chg_s}）\n"
         f"當日位置：{spike['pos_in_day']*100:.0f}%（上影 {spike['upper_wick_ratio']*100:.0f}% / 下影 {spike['lower_wick_ratio']*100:.0f}%）\n"
         f"註：純觀察提醒，既有 5 分 K 停損停利不變；歷史統計爆量後略偏延續而非反轉，請自行判讀。"
@@ -701,13 +954,13 @@ def evaluate_signals(
     # --- A. 最高優先：使用者真實部位（positions.txt）出場通知 ---
     for mp, dec in manual_exits:
         if mp.side == "LONG":
-            est_gross_twd = (curr.close - mp.entry_price) * mp.lots * 1000.0
+            est_gross_twd = (curr.close - mp.entry_price) * mp.shares
             dir_code = "LONG_EXIT"
             side_zh = "多單"
             action_zh = "賣出平倉"
             band_ref = f"VWAP {official_vwap:.2f} / +2σ {curr.upper_2:.2f}"
         else:
-            est_gross_twd = (mp.entry_price - curr.close) * mp.lots * 1000.0
+            est_gross_twd = (mp.entry_price - curr.close) * mp.shares
             dir_code = "SHORT_COVER"
             side_zh = "空單"
             action_zh = "買進回補"
@@ -718,7 +971,7 @@ def evaluate_signals(
         manual_body = (
             f"{icon}【真實部位｜{side_zh}{action_zh}（{stage_zh}）】\n"
             f"觸發原因：{dec.signal_type}\n"
-            f"你的成本 {mp.entry_price:.2f}（{mp.lots} 張） → 現價 {curr.close:.2f}（預估毛損益 {est_gross_twd:+,.0f} 元 / {dec.pnl_pct:+.2f}%）\n"
+            f"你的成本 {mp.entry_price:.2f}（{mp.shares:,} 股） → 現價 {curr.close:.2f}（預估毛損益 {est_gross_twd:+,.0f} 元 / {dec.pnl_pct:+.2f}%）\n"
             f"操作提醒：請於券商介面手動執行「{action_zh}」（{band_ref}）；平倉後請將此行從 positions.txt 移除或加 #{rvol_line}"
         )
         events.append(
@@ -974,6 +1227,7 @@ class FubonMarketSession:
         self.cert_pw = get_env_required("FUBON_CERT_PASSWORD")
         self.sdk: Any = None
         self.rest_stock: Any = None
+        self.stock_account: Any = None
 
     def connect(self) -> None:
         from fubon_neo.sdk import FubonSDK
@@ -981,7 +1235,7 @@ class FubonMarketSession:
         if not Path(self.cert_path).exists():
             raise FileNotFoundError(f"找不到富邦憑證檔案：{self.cert_path}")
 
-        self.logger.info("正在登入富邦新一代 API（僅初始化行情模組）...")
+        self.logger.info("正在登入富邦新一代 API（唯讀行情與成交查詢，無下單功能）...")
         sdk = None
         for attempt in range(3):
             try:
@@ -997,6 +1251,8 @@ class FubonMarketSession:
         login_res = sdk.login(self.fubon_id, self.fubon_pw, self.cert_path, self.cert_pw)
         if not getattr(login_res, "is_success", False):
             raise RuntimeError(f"富邦 API 登入失敗：{login_res}")
+        accounts = list(getattr(login_res, "data", None) or [])
+        self.stock_account = pick_stock_account(accounts)
 
         for attempt in range(3):
             try:
@@ -1032,6 +1288,28 @@ class FubonMarketSession:
             finally:
                 self.sdk = None
                 self.rest_stock = None
+                self.stock_account = None
+
+    def fetch_today_fills(self, date_str: str) -> Optional[List[Dict[str, Any]]]:
+        """唯讀查詢當日成交明細（filled_history）；失敗時回傳 None 以避免誤清 positions.txt。"""
+        if self.sdk is None or self.stock_account is None:
+            return None
+        ymd = date_str.replace("-", "")
+        try:
+            res = call_with_retry(
+                lambda: self.sdk.stock.filled_history(self.stock_account, ymd, ymd),
+                action_label=f"filled_history:{ymd}",
+                reconnect_fn=self.reconnect,
+                logger=self.logger,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("[部位同步] 查詢當日成交失敗（本輪略過不更動 %s）：%s", DEFAULT_POSITIONS_PATH.name, exc)
+            return None
+        if not getattr(res, "is_success", False):
+            self.logger.warning("[部位同步] 當日成交 API 回傳失敗：%s", getattr(res, "message", res))
+            return None
+        items = list(getattr(res, "data", None) or [])
+        return [fill_to_row(x) for x in items]
 
     def fetch_quote(self, symbol: str) -> dict:
         raw = call_with_retry(
@@ -1290,8 +1568,9 @@ def check_1m_vol_spikes_once(
     *,
     symbol_meta_cache: Optional[Dict[str, Tuple[str, float]]] = None,
     multiplier: float = 5.0,
-    min_volume: float = 50.0,
+    min_volume: float = 300.0,
     baseline_mode: str = "prev5",
+    day_avg_multiplier: float = 3.0,
     cooldown_minutes: int = 15,
     dry_run: bool = False,
     win_notify: bool = True,
@@ -1316,6 +1595,7 @@ def check_1m_vol_spikes_once(
                 multiplier=multiplier,
                 min_volume=min_volume,
                 baseline_mode=baseline_mode,
+                day_avg_multiplier=day_avg_multiplier,
             )
             if spike is None:
                 continue
@@ -1670,8 +1950,10 @@ def main() -> int:
     parser.add_argument("--screen-min-range", type=float, default=0.0, help="搭配 --auto-screen，近 20 日平均日振幅下限 %%（預設 0 關閉，符合 ETF 模式）")
     parser.add_argument("--allow-leveraged-etf", action="store_true", help="搭配 --auto-screen，允許正2/反1 槓桿與反向型 ETF（預設排除）")
     parser.add_argument("--no-1m-vol-spike", action="store_true", help="停用 1 分 K 爆量觀察提醒（預設啟用）")
+    parser.add_argument("--no-sync-positions", action="store_true", help="停用每 5 分鐘從當日成交唯讀自動同步 positions.txt（預設啟用）")
     parser.add_argument("--vol-spike-mult", type=float, default=5.0, help="1 分 K 爆量倍數門檻（預設 5.0 倍）")
-    parser.add_argument("--vol-spike-min-vol", type=float, default=50.0, help="1 分 K 爆量最低成交量門檻（張，預設 50）")
+    parser.add_argument("--vol-spike-min-vol", type=float, default=300.0, help="1 分 K 爆量最低成交量門檻（張，預設 300）")
+    parser.add_argument("--vol-spike-day-mult", type=float, default=3.0, help="當分成交量需同時達當日先前 1 分 K 均量的倍數（預設 3.0，設 0 關閉）")
     parser.add_argument("--vol-spike-baseline", choices=["prev5", "prev1"], default="prev5", help="1 分 K 爆量比較基準（預設 prev5=前5分均量，可改 prev1=前1分）")
     parser.add_argument("--vol-spike-cooldown", type=int, default=15, help="同一檔 1 分 K 爆量提醒冷卻分鐘數（預設 15）")
     parser.add_argument("--fallback-env", action="store_true", help="搭配 --auto-screen，若早盤複篩為 0 檔時改監控 .env 預設清單")
@@ -1803,12 +2085,34 @@ def main() -> int:
         logger.info("監控清單來源：%s -> %s", watchlist_source, ", ".join(watchlist))
 
         # 載入初始真實成交部位（positions.txt）並一併補齊 RVOL 快取
+        enable_pos_sync = not args.no_sync_positions
+        skipped_stock_sell_logged: Set[Tuple[str, int]] = set()
+        if enable_pos_sync and session.stock_account is not None:
+            today_fills = session.fetch_today_fills(today_str)
+            if today_fills is not None:
+                open_pos, closed_sides, skipped_sells = compute_open_positions_from_today_fills(
+                    today_fills, today_str=today_str
+                )
+                for sk_sym, sk_qty in skipped_sells:
+                    if (sk_sym, sk_qty) not in skipped_stock_sell_logged:
+                        logger.info("[部位同步] 略過 %s 當日非現沖賣出 %d 股（無當日買進配對，疑似賣出既有庫存）。", sk_sym, sk_qty)
+                        skipped_stock_sell_logged.add((sk_sym, sk_qty))
+                sync_positions_file_from_fills(
+                    positions_path,
+                    open_pos,
+                    closed_sides,
+                    today_str=today_str,
+                    now_hhmm=now.strftime("%H:%M"),
+                    dry_run=args.dry_run,
+                    logger=logger,
+                )
+
         manual_positions = load_positions_file(positions_path)
         pos_mtime_ns: Optional[int] = positions_path.stat().st_mtime_ns if positions_path.exists() else None
         notified_manual_keys: Set[Tuple[str, str, float]] = set()
         if manual_positions:
             pos_desc = ", ".join(
-                f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f}x{p.lots}張)"
+                f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f}x{p.shares:,}股)"
                 for p in manual_positions
             )
             logger.info("已載入真實部位追蹤（%s）：%s", positions_path.name, pos_desc)
@@ -1865,6 +2169,7 @@ def main() -> int:
                     multiplier=args.vol_spike_mult,
                     min_volume=args.vol_spike_min_vol,
                     baseline_mode=args.vol_spike_baseline,
+                    day_avg_multiplier=args.vol_spike_day_mult,
                     cooldown_minutes=args.vol_spike_cooldown,
                     dry_run=args.dry_run,
                     win_notify=win_notify,
@@ -1876,11 +2181,17 @@ def main() -> int:
         start_now = datetime.now(TZ_TAIPEI)
         logger.info("富邦盤中監控已啟動（監控時段 09:20–13:25，按 Ctrl+C 結束）...")
         spike_desc = (
-            f"1分K爆量觀察：啟用（{ '前1分' if args.vol_spike_baseline == 'prev1' else '前5分均量' } ≥ {args.vol_spike_mult:g}x、≥ {args.vol_spike_min_vol:g} 張、冷卻 {args.vol_spike_cooldown} 分）"
+            f"1分K爆量觀察：啟用（{ '前1分' if args.vol_spike_baseline == 'prev1' else '前5分均量' } ≥ {args.vol_spike_mult:g}x、當日均量 ≥ {args.vol_spike_day_mult:g}x、≥ {args.vol_spike_min_vol:g} 張、冷卻 {args.vol_spike_cooldown} 分）"
             if enable_1m_spike
             else "1分K爆量觀察：停用"
         )
         logger.info(spike_desc)
+        logger.info(
+            "當日成交自動同步：%s",
+            "啟用（每 5 分鐘唯讀查詢 filled_history，僅寫入當日未平倉，單位：股）"
+            if (enable_pos_sync and session.stock_account is not None)
+            else "停用",
+        )
         start_msg = (
             f"🟢【盤中監控已啟動】\n"
             f"日期：{start_now.strftime('%Y-%m-%d')}（{start_now.strftime('%H:%M:%S')}）\n"
@@ -1973,7 +2284,7 @@ def main() -> int:
 
             if hhmm >= 1315 and not time_stop_reminded:
                 open_lines = [
-                    f"  • {p.symbol}（真實{'多單' if p.side == 'LONG' else '空單'} @ {p.entry_price:.2f} × {p.lots} 張）"
+                    f"  • {p.symbol}（真實{'多單' if p.side == 'LONG' else '空單'} @ {p.entry_price:.2f} × {p.shares:,} 股）"
                     for p in manual_positions
                     if p.key() not in notified_manual_keys
                 ]
@@ -2059,7 +2370,7 @@ def main() -> int:
                         logger=logger,
                     )
                 pos_lines = [
-                    f"  • {p.symbol}｜{'做多' if p.side == 'LONG' else '放空'} @ {p.entry_price:.2f}（{p.lots} 張）"
+                    f"  • {p.symbol}｜{'做多' if p.side == 'LONG' else '放空'} @ {p.entry_price:.2f}（{p.shares:,} 股）"
                     for p in manual_positions
                 ]
                 pos_msg = (
@@ -2109,6 +2420,61 @@ def main() -> int:
 
             curr_5m_slot = f"{now.hour:02d}:{(now.minute // 5) * 5:02d}"
             if last_5m_slot != curr_5m_slot:
+                # 每 5 分鐘先唯讀查詢當日成交，把尚未出場部位同步進 positions.txt（單位：股），再熱重載
+                if enable_pos_sync and session.stock_account is not None:
+                    today_fills = session.fetch_today_fills(today_str)
+                    if today_fills is not None:
+                        open_pos, closed_sides, skipped_sells = compute_open_positions_from_today_fills(
+                            today_fills, today_str=today_str
+                        )
+                        for sk_sym, sk_qty in skipped_sells:
+                            if (sk_sym, sk_qty) not in skipped_stock_sell_logged:
+                                logger.info("[部位同步] 略過 %s 當日非現沖賣出 %d 股（無當日買進配對，疑似賣出既有庫存）。", sk_sym, sk_qty)
+                                skipped_stock_sell_logged.add((sk_sym, sk_qty))
+                        sync_positions_file_from_fills(
+                            positions_path,
+                            open_pos,
+                            closed_sides,
+                            today_str=today_str,
+                            now_hhmm=now.strftime("%H:%M"),
+                            dry_run=args.dry_run,
+                            logger=logger,
+                        )
+                    manual_positions, pos_changed, pos_mtime_ns = sync_positions_if_updated(
+                        manual_positions,
+                        positions_path,
+                        last_mtime_ns=pos_mtime_ns,
+                        logger=logger,
+                    )
+                    if pos_changed:
+                        active_keys = {p.key() for p in manual_positions}
+                        notified_manual_keys.intersection_update(active_keys)
+                        extra_pos_syms = [p.symbol for p in manual_positions if p.symbol not in rvol_baseline]
+                        if extra_pos_syms:
+                            rvol_baseline = build_or_update_rvol_cache(
+                                session.rest_stock,
+                                extra_pos_syms,
+                                date_str=today_str,
+                                logger=logger,
+                            )
+                        pos_lines = [
+                            f"  • {p.symbol}｜{'做多' if p.side == 'LONG' else '放空'} @ {p.entry_price:.2f}（{p.shares:,} 股）"
+                            for p in manual_positions
+                        ]
+                        pos_msg = (
+                            "📌【真實部位追蹤已更新】\n"
+                            + ("\n".join(pos_lines) if pos_lines else "目前無追蹤中部位（已全數清空）。")
+                        )
+                        send_line_message(pos_msg, line_token, line_user_id, dry_run=args.dry_run, logger=logger)
+                        if telegram_notify:
+                            send_telegram_message(pos_msg, dry_run=args.dry_run, logger=logger)
+                        if win_notify:
+                            send_windows_notification(
+                                "真實部位追蹤已更新",
+                                ", ".join(f"{p.symbol}({'多' if p.side == 'LONG' else '空'}@{p.entry_price:.2f})" for p in manual_positions) or "已清空部位",
+                                logger=logger,
+                            )
+
                 ok_cnt, err_cnt = check_watchlist_once(
                     session,
                     watchlist,
@@ -2158,6 +2524,7 @@ def main() -> int:
                     multiplier=args.vol_spike_mult,
                     min_volume=args.vol_spike_min_vol,
                     baseline_mode=args.vol_spike_baseline,
+                    day_avg_multiplier=args.vol_spike_day_mult,
                     cooldown_minutes=args.vol_spike_cooldown,
                     dry_run=args.dry_run,
                     win_notify=win_notify,

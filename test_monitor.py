@@ -389,32 +389,48 @@ class TestMonitorLogic(unittest.TestCase):
             select_completed_1m_candles,
         )
 
-        # 1. 剔除尚未收定的當下分鐘 K 棒
+        # 1. 剔除尚未收定的當下分鐘 K 棒（預設門檻：>=300張、前5分均>=5x、當日均量>=3x）
         bars = [
-            make_bar("09:20", 11.20, 11.22, 11.19, 11.21, 20, 11.20),
-            make_bar("09:21", 11.21, 11.22, 11.20, 11.21, 20, 11.20),
-            make_bar("09:22", 11.21, 11.23, 11.20, 11.22, 20, 11.21),
-            make_bar("09:23", 11.22, 11.23, 11.21, 11.22, 20, 11.21),
-            make_bar("09:24", 11.22, 11.24, 11.21, 11.23, 20, 11.21),
-            make_bar("09:25", 11.23, 11.30, 11.22, 11.28, 120, 11.23),  # 6.0x >= 5.0x
+            make_bar("09:20", 11.20, 11.22, 11.19, 11.21, 60, 11.20),
+            make_bar("09:21", 11.21, 11.22, 11.20, 11.21, 60, 11.20),
+            make_bar("09:22", 11.21, 11.23, 11.20, 11.22, 60, 11.21),
+            make_bar("09:23", 11.22, 11.23, 11.21, 11.22, 60, 11.21),
+            make_bar("09:24", 11.22, 11.24, 11.21, 11.23, 60, 11.21),
+            make_bar("09:25", 11.23, 11.30, 11.22, 11.28, 360, 11.23),  # 6.0x >= 5x 且 >=300張 且 6.0x >= 3x 當日均量
             make_bar("09:26", 11.28, 11.29, 11.27, 11.28, 5, 11.23),    # 未完成
         ]
         done = select_completed_1m_candles(bars, datetime(2026, 12, 31, 9, 26, 5, tzinfo=TZ_TAIPEI))
         self.assertEqual(extract_hhmm(done[-1].timestamp), "09:25")
 
-        # 2. prev5 與 prev1 判定 + 最低張數防呆
-        sp = detect_1m_volume_spike(done, multiplier=5.0, min_volume=50.0, baseline_mode="prev5")
+        # 2. prev5 與 prev1 判定 + 最低張數防呆 + 當日均量濾網
+        sp = detect_1m_volume_spike(done, multiplier=5.0, min_volume=300.0, baseline_mode="prev5", day_avg_multiplier=3.0)
         self.assertIsNotNone(sp)
         self.assertAlmostEqual(sp["vol_ratio"], 6.0)
+        self.assertAlmostEqual(sp["day_vol_ratio"], 6.0)
         self.assertEqual(sp["bar_dir"], "紅K")
-        self.assertIsNone(detect_1m_volume_spike(done, multiplier=5.0, min_volume=200.0, baseline_mode="prev5"))
-        sp1 = detect_1m_volume_spike(done, multiplier=5.0, min_volume=50.0, baseline_mode="prev1")
+        self.assertIsNone(detect_1m_volume_spike(done, multiplier=5.0, min_volume=500.0, baseline_mode="prev5"))
+        sp1 = detect_1m_volume_spike(done, multiplier=5.0, min_volume=300.0, baseline_mode="prev1")
         self.assertIsNotNone(sp1)
+
+        # 2b. 早盤大量拉高當日均量時，冷清期的小幅反彈（即使 > 前5分 5x）應被當日均量門檻過濾
+        quiet_bars = [
+            make_bar("09:00", 6.20, 6.22, 6.18, 6.20, 1000, 6.20),
+            make_bar("09:01", 6.20, 6.22, 6.18, 6.20, 1000, 6.20),
+            make_bar("09:59", 6.20, 6.21, 6.20, 6.21, 16, 6.20),
+            make_bar("10:00", 6.21, 6.21, 6.20, 6.21, 16, 6.20),
+            make_bar("10:01", 6.21, 6.21, 6.20, 6.21, 16, 6.20),
+            make_bar("10:02", 6.21, 6.21, 6.20, 6.21, 16, 6.20),
+            make_bar("10:03", 6.21, 6.21, 6.20, 6.21, 16, 6.20),
+            make_bar("10:04", 6.21, 6.21, 6.21, 6.21, 95, 6.20),   # 前5分 5.9x，但 <300張 且 < 當日均量 297張
+        ]
+        self.assertIsNone(detect_1m_volume_spike(quiet_bars))
+        self.assertIsNone(detect_1m_volume_spike(quiet_bars, min_volume=50.0, day_avg_multiplier=3.0))
 
         # 3. 訊息內容與 1m 等待秒數
         msg = format_1m_volume_spike_message("00991A", "主動復華未來50", sp, ref_price=11.00)
         self.assertIn("1分K爆量觀察", msg)
         self.assertIn("6.0x", msg)
+        self.assertIn("當日均量", msg)
         wait_s = seconds_until_next_1min_close(datetime(2026, 12, 31, 9, 25, 20, tzinfo=TZ_TAIPEI), buffer_seconds=5)
         self.assertAlmostEqual(wait_s, 45.0)
 
@@ -428,10 +444,10 @@ class TestMonitorLogic(unittest.TestCase):
                 return {"name": "主動復華未來50", "referencePrice": 11.0}
 
         raw_rows = [
-            {"date": f"2026-12-31T09:{m:02d}:00.000+08:00", "open": 11.2, "high": 11.25, "low": 11.19, "close": 11.22, "volume": 20}
+            {"date": f"2026-12-31T09:{m:02d}:00.000+08:00", "open": 11.2, "high": 11.25, "low": 11.19, "close": 11.22, "volume": 60}
             for m in range(20, 25)
         ] + [
-            {"date": "2026-12-31T09:25:00.000+08:00", "open": 11.22, "high": 11.30, "low": 11.21, "close": 11.28, "volume": 120},
+            {"date": "2026-12-31T09:25:00.000+08:00", "open": 11.22, "high": 11.30, "low": 11.21, "close": 11.28, "volume": 360},
             {"date": "2026-12-31T09:26:00.000+08:00", "open": 11.28, "high": 11.29, "low": 11.27, "close": 11.28, "volume": 5},
         ]
         last_ts, last_dt, stats = {}, {}, {"WARN": 0}
@@ -460,6 +476,86 @@ class TestMonitorLogic(unittest.TestCase):
                 now_dt=datetime(2026, 12, 31, 9, 27, 5, tzinfo=TZ_TAIPEI), logger=lg,
             )
         self.assertEqual((n1, n2, n3), (1, 0, 0))
+
+    def test_today_fills_sync_shares_and_readonly_guard(self):
+        import re
+        import tempfile
+        from pathlib import Path
+        from fubon_vwap_monitor import (
+            AUTO_SYNC_BEGIN,
+            AUTO_SYNC_END,
+            ManualPosition,
+            compute_open_positions_from_today_fills,
+            load_positions_file,
+            sync_positions_file_from_fills,
+        )
+
+        # 1. FIFO 配對（單位：股），僅採計當日；忽略非當日成交與無當日買進配對的 Stock 賣出（舊倉）
+        fills = [
+            # 昨日成交：應完全忽略
+            {"date": "2026-12-30", "filled_time": "09:10:00", "stock_no": "0050", "buy_sell": "Buy", "order_type": "Stock", "filled_price": 60.0, "filled_qty": 1000, "order_no": "y1", "filled_no": "1"},
+            # 當日 009816：買 1000 @13.10 -> 買 500 @13.30 -> 賣 1000 @13.40 => FIFO 剩 500 股 @13.30 (含零股)
+            {"date": "2026-12-31", "filled_time": "09:20:00", "stock_no": "009816", "buy_sell": "Buy", "order_type": "Stock", "filled_price": 13.10, "filled_qty": 1000, "order_no": "a1", "filled_no": "1"},
+            {"date": "2026-12-31", "filled_time": "09:40:00", "stock_no": "009816", "buy_sell": "Buy", "order_type": "Stock", "filled_price": 13.30, "filled_qty": 500, "order_no": "a2", "filled_no": "2"},
+            {"date": "2026-12-31", "filled_time": "10:00:00", "stock_no": "009816", "buy_sell": "Sell", "order_type": "Stock", "filled_price": 13.40, "filled_qty": 1000, "order_no": "a3", "filled_no": "3"},
+            # 當日 00922：單獨現股賣出 2000 -> 疑似賣既有庫存，略過
+            {"date": "2026-12-31", "filled_time": "10:05:00", "stock_no": "00922", "buy_sell": "Sell", "order_type": "Stock", "filled_price": 33.10, "filled_qty": 2000, "order_no": "b1", "filled_no": "1"},
+            # 當日 009828：現沖賣出 3000 @6.25 -> SHORT
+            {"date": "2026-12-31", "filled_time": "10:10:00", "stock_no": "009828", "buy_sell": "Sell", "order_type": "DayTrade", "filled_price": 6.25, "filled_qty": 3000, "order_no": "c1", "filled_no": "1"},
+            # 當日 00405A：買 8000 -> 賣 8000 => 已全數平倉
+            {"date": "2026-12-31", "filled_time": "09:25:00", "stock_no": "00405A", "buy_sell": "Buy", "order_type": "Stock", "filled_price": 6.14, "filled_qty": 8000, "order_no": "d1", "filled_no": "1"},
+            {"date": "2026-12-31", "filled_time": "10:15:00", "stock_no": "00405A", "buy_sell": "Sell", "order_type": "Stock", "filled_price": 6.20, "filled_qty": 8000, "order_no": "d2", "filled_no": "2"},
+        ]
+        open_pos, closed_sides, skipped = compute_open_positions_from_today_fills(fills, today_str="2026-12-31")
+        self.assertEqual(
+            open_pos,
+            [
+                ManualPosition("009816", "LONG", 13.30, 500, entry_time="09:40"),
+                ManualPosition("009828", "SHORT", 6.25, 3000, entry_time="10:10"),
+            ],
+        )
+        self.assertIn(("00405A", "LONG"), closed_sides)
+        self.assertEqual(skipped, [("00922", 2000)])
+
+        # 2. 寫入 positions.txt：手動已平倉自動加 # 註解、無交易手動行不動、不重複寫入、再次呼叫冪等
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf = Path(tmpdir) / "positions.txt"
+            pf.write_text("# header\n00405A,long,6.14,8000\n2330,long,1000,1000\n", encoding="utf-8")
+            changed, _ = sync_positions_file_from_fills(
+                pf, open_pos, closed_sides, today_str="2026-12-31", now_hhmm="10:20"
+            )
+            self.assertTrue(changed)
+            txt = pf.read_text(encoding="utf-8")
+            self.assertIn("# [自動平倉 2026-12-31 10:20] 00405A,long,6.14,8000", txt)
+            self.assertIn("2330,long,1000,1000", txt)
+            self.assertIn(AUTO_SYNC_BEGIN, txt)
+            self.assertIn("009816,long,13.3,500,09:40", txt)
+            self.assertIn("009828,short,6.25,3000,10:10", txt)
+            self.assertIn(AUTO_SYNC_END, txt)
+            loaded = load_positions_file(pf)
+            self.assertEqual(
+                [(p.symbol, p.side, p.entry_price, p.shares) for p in loaded],
+                [("2330", "LONG", 1000.0, 1000), ("009816", "LONG", 13.3, 500), ("009828", "SHORT", 6.25, 3000)],
+            )
+            # 冪等檢查
+            changed2, _ = sync_positions_file_from_fills(
+                pf, open_pos, closed_sides, today_str="2026-12-31", now_hhmm="10:25"
+            )
+            self.assertFalse(changed2)
+            # 區塊外已有手動 009816 時不重複寫入
+            pf2 = Path(tmpdir) / "positions2.txt"
+            pf2.write_text("009816,long,13.3,500\n", encoding="utf-8")
+            sync_positions_file_from_fills(
+                pf2, open_pos, set(), today_str="2026-12-31", now_hhmm="10:20"
+            )
+            self.assertEqual([p.symbol for p in load_positions_file(pf2)].count("009816"), 1)
+
+        # 3. 唯讀安全邊界：主監控不得出現下單 API 或 import Order
+        src = Path("fubon_vwap_monitor.py").read_text(encoding="utf-8")
+        for bad in ("place_order", "modify_price", "modify_quantity", "cancel_order",
+                    "batch_place_order", "single_condition", "multi_condition"):
+            self.assertNotIn(bad, src, f"監控程式不得出現 {bad}")
+        self.assertIsNone(re.search(r"\bimport\s+.*\bOrder\b", src), "監控程式不得 import Order")
 
 
 if __name__ == "__main__":
