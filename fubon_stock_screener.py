@@ -69,6 +69,7 @@ LINE_PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
 @dataclass
 class ScreenerConfig:
     etf_only: bool = True                       # 僅篩選台股 ETF（00 開頭），設 False 可切回一般上市個股
+    exclude_leveraged_inverse: bool = True      # 預設排除槓桿／反向型 ETF（正2 / 反1 / L / R，一般帳戶未簽署前無法交易）
     min_price: float = 0.0                      # 不限最低股價（<=0 代表不限制）
     max_price: float = float("inf")             # 不限最高股價（inf 或 <=0 代表不限制）
     min_prev_volume_lots: int = 20_000          # 昨日成交量下限（張）
@@ -166,6 +167,16 @@ def fetch_restricted_symbols(dump_raw: bool = False) -> Tuple[Set[str], Set[str]
 ETF_CODE_RE = re.compile(r"00[0-9]{2,4}[A-Z]?")
 
 
+def is_leveraged_or_inverse_etf(symbol: str, name: str = "") -> bool:
+    """判斷是否為台股槓桿／反向型 ETF（L/R 或名稱含正2/反1/槓桿/反向，一般帳戶未簽署前無法交易）。"""
+    s = symbol.strip().upper()
+    if ETF_CODE_RE.fullmatch(s) and s.endswith(("L", "R")):
+        return True
+    if any(k in (name or "") for k in ("正2", "反1", "槓桿", "反向")):
+        return True
+    return False
+
+
 def _price_in_range(price: float, cfg: ScreenerConfig) -> bool:
     if price <= 0:
         return False
@@ -177,7 +188,10 @@ def _price_in_range(price: float, cfg: ScreenerConfig) -> bool:
 
 
 def describe_screener_scope(cfg: ScreenerConfig) -> str:
-    kind = "只限 ETF" if cfg.etf_only else "上市一般個股"
+    if cfg.etf_only:
+        kind = "只限 ETF（排除正2/反1）" if cfg.exclude_leveraged_inverse else "只限 ETF"
+    else:
+        kind = "上市一般個股"
     has_min = cfg.min_price > 0
     has_max = cfg.max_price > 0 and cfg.max_price != float("inf")
     if not has_min and not has_max:
@@ -192,17 +206,21 @@ def describe_screener_scope(cfg: ScreenerConfig) -> str:
     return f"{kind}、{price_str}、{vol_str}、非注意/處置股"
 
 
-def is_eligible_ticker(symbol: str, cfg: ScreenerConfig) -> bool:
-    """預設僅保留台股 ETF（00 開頭）；若 etf_only=False 則保留 4 碼上市一般個股或白名單 ETF。"""
+def is_eligible_ticker(symbol: str, cfg: ScreenerConfig, name: str = "") -> bool:
+    """預設僅保留一般型台股 ETF（00 開頭且排除槓桿 L/反向 R）；若 etf_only=False 則保留 4 碼一般個股或白名單 ETF。"""
     if symbol in cfg.leveraged_etf_allowlist:
         return True
     if cfg.etf_only:
-        return bool(ETF_CODE_RE.fullmatch(symbol))
+        if not ETF_CODE_RE.fullmatch(symbol):
+            return False
+        if cfg.exclude_leveraged_inverse and is_leveraged_or_inverse_etf(symbol, name):
+            return False
+        return True
     return bool(re.fullmatch(r"[1-9][0-9]{3}", symbol))
 
 
 def run_premarket_screen(cfg: ScreenerConfig, dump_raw: bool = False) -> List[Candidate]:
-    """階段一：盤前初篩（依昨日收盤價、昨日成交量、排除注意／處置股與原型 ETF）。"""
+    """階段一：盤前初篩（依昨日收盤價、昨日成交量、排除注意／處置股與槓反 ETF）。"""
     rows = fetch_json(TWSE_STOCK_DAY_ALL_URL, timeout=25)
     if dump_raw:
         print(f"[RAW DUMP] TWSE STOCK_DAY_ALL: count={len(rows)}, sample={json.dumps(rows[:2], ensure_ascii=False)}")
@@ -215,7 +233,7 @@ def run_premarket_screen(cfg: ScreenerConfig, dump_raw: bool = False) -> List[Ca
         name = str(r.get("Name") or "").strip()
         if not symbol or symbol in excluded:
             continue
-        if not is_eligible_ticker(symbol, cfg):
+        if not is_eligible_ticker(symbol, cfg, name=name):
             continue
 
         prev_close = safe_float(r.get("ClosingPrice"))
@@ -509,6 +527,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=["premarket", "intraday"], default="premarket", help="premarket=盤前初篩 / intraday=早盤即時複篩")
     parser.add_argument("--top", type=int, default=5, help="顯示前幾檔候選（預設 5）")
     parser.add_argument("--stocks-only", action="store_true", help="改回篩選上市一般個股（預設只限 ETF）")
+    parser.add_argument("--allow-leveraged-etf", action="store_true", help="ETF 模式下允許槓桿／反向型 ETF（正2/反1，預設排除）")
     parser.add_argument("--min-price", type=float, default=0.0, help="最低股價（預設 0=不限制）")
     parser.add_argument("--max-price", type=float, default=0.0, help="最高股價（預設 0=不限制）")
     parser.add_argument("--min-early-vol", type=int, default=3000, help="早盤最低成交量門檻（張，預設 3000）")
@@ -528,6 +547,7 @@ def main() -> int:
     allow_etfs = tuple(s.strip() for s in args.include_etf.split(",") if s.strip())
     cfg = ScreenerConfig(
         etf_only=not args.stocks_only,
+        exclude_leveraged_inverse=not args.allow_leveraged_etf,
         min_price=args.min_price,
         max_price=args.max_price if args.max_price > 0 else float("inf"),
         top_n=args.top,

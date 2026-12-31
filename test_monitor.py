@@ -379,6 +379,88 @@ class TestMonitorLogic(unittest.TestCase):
             else:
                 os.environ["ENABLE_WINDOWS_NOTIFY"] = orig
 
+    def test_1m_volume_spike_detection_and_cooldown(self):
+        import logging
+        from fubon_vwap_monitor import (
+            check_1m_vol_spikes_once,
+            detect_1m_volume_spike,
+            format_1m_volume_spike_message,
+            seconds_until_next_1min_close,
+            select_completed_1m_candles,
+        )
+
+        # 1. 剔除尚未收定的當下分鐘 K 棒
+        bars = [
+            make_bar("09:20", 11.20, 11.22, 11.19, 11.21, 20, 11.20),
+            make_bar("09:21", 11.21, 11.22, 11.20, 11.21, 20, 11.20),
+            make_bar("09:22", 11.21, 11.23, 11.20, 11.22, 20, 11.21),
+            make_bar("09:23", 11.22, 11.23, 11.21, 11.22, 20, 11.21),
+            make_bar("09:24", 11.22, 11.24, 11.21, 11.23, 20, 11.21),
+            make_bar("09:25", 11.23, 11.30, 11.22, 11.28, 120, 11.23),  # 6.0x >= 5.0x
+            make_bar("09:26", 11.28, 11.29, 11.27, 11.28, 5, 11.23),    # 未完成
+        ]
+        done = select_completed_1m_candles(bars, datetime(2026, 12, 31, 9, 26, 5, tzinfo=TZ_TAIPEI))
+        self.assertEqual(extract_hhmm(done[-1].timestamp), "09:25")
+
+        # 2. prev5 與 prev1 判定 + 最低張數防呆
+        sp = detect_1m_volume_spike(done, multiplier=5.0, min_volume=50.0, baseline_mode="prev5")
+        self.assertIsNotNone(sp)
+        self.assertAlmostEqual(sp["vol_ratio"], 6.0)
+        self.assertEqual(sp["bar_dir"], "紅K")
+        self.assertIsNone(detect_1m_volume_spike(done, multiplier=5.0, min_volume=200.0, baseline_mode="prev5"))
+        sp1 = detect_1m_volume_spike(done, multiplier=5.0, min_volume=50.0, baseline_mode="prev1")
+        self.assertIsNotNone(sp1)
+
+        # 3. 訊息內容與 1m 等待秒數
+        msg = format_1m_volume_spike_message("00991A", "主動復華未來50", sp, ref_price=11.00)
+        self.assertIn("1分K爆量觀察", msg)
+        self.assertIn("6.0x", msg)
+        wait_s = seconds_until_next_1min_close(datetime(2026, 12, 31, 9, 25, 20, tzinfo=TZ_TAIPEI), buffer_seconds=5)
+        self.assertAlmostEqual(wait_s, 45.0)
+
+        # 4. 去重與冷卻防洗版（dry_run 不發真實推播）
+        class FakeSession:
+            def __init__(self, rows):
+                self._rows = rows
+            def fetch_candles_1m(self, symbol):
+                return {"data": self._rows}
+            def fetch_quote(self, symbol):
+                return {"name": "主動復華未來50", "referencePrice": 11.0}
+
+        raw_rows = [
+            {"date": f"2026-12-31T09:{m:02d}:00.000+08:00", "open": 11.2, "high": 11.25, "low": 11.19, "close": 11.22, "volume": 20}
+            for m in range(20, 25)
+        ] + [
+            {"date": "2026-12-31T09:25:00.000+08:00", "open": 11.22, "high": 11.30, "low": 11.21, "close": 11.28, "volume": 120},
+            {"date": "2026-12-31T09:26:00.000+08:00", "open": 11.28, "high": 11.29, "low": 11.27, "close": 11.28, "volume": 5},
+        ]
+        last_ts, last_dt, stats = {}, {}, {"WARN": 0}
+        lg = logging.getLogger("test_1m_spike")
+        from unittest.mock import patch
+        with patch("fubon_vwap_monitor.append_signals_to_csv"):
+            n1 = check_1m_vol_spikes_once(
+                FakeSession(raw_rows), ["00991A"], "", "", last_ts, last_dt, stats,
+                dry_run=True, win_notify=False, telegram_notify=False,
+                now_dt=datetime(2026, 12, 31, 9, 26, 5, tzinfo=TZ_TAIPEI), logger=lg,
+            )
+            # 同根重複檢查 -> 略過
+            n2 = check_1m_vol_spikes_once(
+                FakeSession(raw_rows), ["00991A"], "", "", last_ts, last_dt, stats,
+                dry_run=True, win_notify=False, telegram_notify=False,
+                now_dt=datetime(2026, 12, 31, 9, 26, 30, tzinfo=TZ_TAIPEI), logger=lg,
+            )
+            # 1 分鐘後再爆量 -> 冷卻中略過
+            raw_rows2 = raw_rows[:-1] + [
+                {"date": "2026-12-31T09:26:00.000+08:00", "open": 11.28, "high": 11.35, "low": 11.27, "close": 11.34, "volume": 300},
+                {"date": "2026-12-31T09:27:00.000+08:00", "open": 11.34, "high": 11.35, "low": 11.33, "close": 11.34, "volume": 5},
+            ]
+            n3 = check_1m_vol_spikes_once(
+                FakeSession(raw_rows2), ["00991A"], "", "", last_ts, last_dt, stats,
+                dry_run=True, win_notify=False, telegram_notify=False,
+                now_dt=datetime(2026, 12, 31, 9, 27, 5, tzinfo=TZ_TAIPEI), logger=lg,
+            )
+        self.assertEqual((n1, n2, n3), (1, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

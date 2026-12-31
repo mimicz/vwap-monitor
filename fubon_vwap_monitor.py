@@ -494,6 +494,97 @@ def select_completed_candles(candles: List[Candle], now_dt: datetime) -> List[Ca
     return candles
 
 
+def select_completed_1m_candles(candles: List[Candle], now_dt: datetime) -> List[Candle]:
+    """若最後一根 1 分 K 屬於目前尚未收定的分鐘，剔除該未完成 K 棒。"""
+    curr_hhmm = now_dt.strftime("%H:%M")
+    if len(candles) >= 2 and extract_hhmm(candles[-1].timestamp) == curr_hhmm:
+        return candles[:-1]
+    return candles
+
+
+def detect_1m_volume_spike(
+    candles: Sequence[Candle],
+    *,
+    multiplier: float = 5.0,
+    min_volume: float = 50.0,
+    min_baseline: float = 10.0,
+    baseline_mode: str = "prev5",
+) -> Optional[dict]:
+    """
+    偵測最新一根「已收定 1 分 K」是否出現爆量（比前 5 分均量或前 1 分鐘量高 multiplier 倍以上）。
+    僅為純觀察提醒，不改變既有 5 分 K 停損停利策略。
+    """
+    lookback = 1 if baseline_mode == "prev1" else 5
+    if len(candles) < lookback + 1:
+        return None
+    curr = candles[-1]
+    bar_time = curr.time or extract_hhmm(curr.timestamp)
+    if bar_time and (bar_time < "09:05" or bar_time >= "13:25"):
+        return None
+    if curr.volume < min_volume or curr.close <= 0:
+        return None
+
+    prev_bars = candles[-(lookback + 1) : -1]
+    baseline_vol = sum(b.volume for b in prev_bars) / float(lookback)
+    if baseline_vol < min_baseline:
+        return None
+    vol_ratio = curr.volume / baseline_vol
+    if vol_ratio < multiplier:
+        return None
+
+    day_high = max(b.high for b in candles)
+    day_low = min(b.low for b in candles)
+    pos_in_day = ((curr.close - day_low) / (day_high - day_low)) if day_high > day_low else 0.5
+    span = curr.high - curr.low
+    upper_wick = (curr.high - max(curr.open, curr.close)) / span if span > 0 else 0.0
+    lower_wick = (min(curr.open, curr.close) - curr.low) / span if span > 0 else 0.0
+    if curr.close > curr.open:
+        bar_dir = "紅K"
+    elif curr.close < curr.open:
+        bar_dir = "黑K"
+    else:
+        bar_dir = "十字"
+    bar_ret_pct = ((curr.close / curr.open - 1.0) * 100.0) if curr.open > 0 else 0.0
+
+    return {
+        "bar_time": bar_time,
+        "bar_timestamp": curr.timestamp,
+        "open": curr.open,
+        "high": curr.high,
+        "low": curr.low,
+        "close": curr.close,
+        "vwap": curr.vwap,
+        "volume": curr.volume,
+        "baseline_vol": baseline_vol,
+        "vol_ratio": vol_ratio,
+        "bar_dir": bar_dir,
+        "bar_ret_pct": bar_ret_pct,
+        "pos_in_day": pos_in_day,
+        "upper_wick_ratio": upper_wick,
+        "lower_wick_ratio": lower_wick,
+    }
+
+
+def format_1m_volume_spike_message(
+    symbol: str,
+    name: str,
+    spike: dict,
+    ref_price: float = 0.0,
+    baseline_mode: str = "prev5",
+) -> str:
+    base_lbl = "前1分" if baseline_mode == "prev1" else "前5分均量"
+    chg_s = ""
+    if ref_price > 0:
+        chg_s = f"｜距昨收 {((spike['close'] / ref_price - 1.0) * 100.0):+.2f}%"
+    return (
+        f"⚠️【1分K爆量觀察｜{spike['bar_time']}】{name}（{symbol}）\n"
+        f"當分成交量：{spike['volume']:,.0f} 張（{base_lbl} {spike['baseline_vol']:,.0f} 張的 {spike['vol_ratio']:.1f}x）\n"
+        f"該根 K 棒：{spike['bar_dir']} {spike['open']:.2f} → {spike['close']:.2f}（{spike['bar_ret_pct']:+.2f}%{chg_s}）\n"
+        f"當日位置：{spike['pos_in_day']*100:.0f}%（上影 {spike['upper_wick_ratio']*100:.0f}% / 下影 {spike['lower_wick_ratio']*100:.0f}%）\n"
+        f"註：純觀察提醒，既有 5 分 K 停損停利不變；歷史統計爆量後略偏延續而非反轉，請自行判讀。"
+    )
+
+
 def evaluate_signals(
     symbol: str,
     name: str,
@@ -960,6 +1051,15 @@ class FubonMarketSession:
         )
         return as_dict(raw)
 
+    def fetch_candles_1m(self, symbol: str) -> dict:
+        raw = call_with_retry(
+            lambda: self.rest_stock.intraday.candles(symbol=symbol, timeframe="1", sort="asc"),
+            action_label=f"candles1m:{symbol}",
+            reconnect_fn=self.reconnect,
+            logger=self.logger,
+        )
+        return as_dict(raw)
+
 
 def dump_raw_payload(symbol: str, quote: dict, candles_resp: dict, logger: logging.Logger) -> None:
     """印出富邦 API 實際回傳結構，供 Phase 1 欄位驗證使用。"""
@@ -1011,6 +1111,7 @@ def check_watchlist_once(
     short_traded_today: Optional[Set[str]] = None,
     manual_positions: Optional[List[ManualPosition]] = None,
     notified_manual_keys: Optional[Set[Tuple[str, str, float]]] = None,
+    symbol_meta_cache: Optional[Dict[str, Tuple[str, float]]] = None,
     logger: logging.Logger,
 ) -> Tuple[int, int]:
     """
@@ -1048,6 +1149,9 @@ def check_watchlist_once(
             rvol_val = calc_rvol(symbol, latest_hhmm, cum_vol, rvol_map)
 
             name = str(quote.get("name") or symbol)
+            if symbol_meta_cache is not None:
+                ref_p = float(quote.get("referencePrice") or quote.get("previousClose") or 0)
+                symbol_meta_cache[symbol] = (name, ref_p)
             sig_ts, events = evaluate_signals(
                 symbol,
                 name,
@@ -1175,6 +1279,108 @@ def check_watchlist_once(
     return success_count, error_count
 
 
+def check_1m_vol_spikes_once(
+    session: FubonMarketSession,
+    symbols: Sequence[str],
+    line_token: str,
+    line_user_id: str,
+    last_bar_ts: Dict[str, str],
+    last_sent_dt: Dict[str, datetime],
+    stats: Dict[str, int],
+    *,
+    symbol_meta_cache: Optional[Dict[str, Tuple[str, float]]] = None,
+    multiplier: float = 5.0,
+    min_volume: float = 50.0,
+    baseline_mode: str = "prev5",
+    cooldown_minutes: int = 15,
+    dry_run: bool = False,
+    win_notify: bool = True,
+    telegram_notify: bool = True,
+    now_dt: Optional[datetime] = None,
+    logger: logging.Logger,
+) -> int:
+    """每分鐘檢查已收定 1 分 K 是否爆量；具冷卻防洗版，寫入 CSV（direction=WARN）。回傳本輪推播筆數。"""
+    unique_syms = list(dict.fromkeys(symbols))
+    meta = symbol_meta_cache if symbol_meta_cache is not None else {}
+    triggered = 0
+
+    for symbol in unique_syms:
+        try:
+            resp = session.fetch_candles_1m(symbol)
+            raw_bars = resp.get("data", []) if isinstance(resp, dict) else []
+            candles = parse_candles_with_vwap(raw_bars)
+            dt = now_dt or datetime.now(TZ_TAIPEI)
+            completed = select_completed_1m_candles(candles, dt)
+            spike = detect_1m_volume_spike(
+                completed,
+                multiplier=multiplier,
+                min_volume=min_volume,
+                baseline_mode=baseline_mode,
+            )
+            if spike is None:
+                continue
+            if last_bar_ts.get(symbol) == spike["bar_timestamp"]:
+                continue
+            prev_dt = last_sent_dt.get(symbol)
+            if prev_dt is not None and (dt - prev_dt).total_seconds() < cooldown_minutes * 60:
+                last_bar_ts[symbol] = spike["bar_timestamp"]
+                continue
+
+            if symbol not in meta:
+                try:
+                    q = session.fetch_quote(symbol)
+                    meta[symbol] = (
+                        str(q.get("name") or symbol),
+                        float(q.get("referencePrice") or q.get("previousClose") or 0),
+                    )
+                except Exception:
+                    meta[symbol] = (symbol, 0.0)
+            name, ref_price = meta[symbol]
+            msg = format_1m_volume_spike_message(symbol, name, spike, ref_price=ref_price, baseline_mode=baseline_mode)
+            logger.info("-> 1分K爆量觀察：\n%s", msg)
+
+            sent_line = send_line_message(msg, line_token, line_user_id, dry_run=dry_run, logger=logger)
+            sent_tg = send_telegram_message(msg, dry_run=dry_run, logger=logger) if telegram_notify else False
+            sent = sent_line or sent_tg
+            if win_notify:
+                send_windows_notification(
+                    f"[{spike['bar_time']}] {name}（{symbol}）｜1分K爆量 {spike['vol_ratio']:.1f}x",
+                    f"{spike['bar_dir']} {spike['open']:.2f}→{spike['close']:.2f}｜量 {spike['volume']:,.0f} 張",
+                    logger=logger,
+                )
+            chg_pct = ((spike["close"] / ref_price - 1.0) * 100.0) if ref_price > 0 else 0.0
+            ev = SignalEvent(
+                bar_time=spike["bar_time"],
+                bar_timestamp=spike["bar_timestamp"],
+                symbol=symbol,
+                name=name,
+                direction="WARN",
+                signal_type="1分K爆量觀察",
+                close=spike["close"],
+                chg_pct=chg_pct,
+                vwap=spike["vwap"],
+                vol_ratio=spike["vol_ratio"],
+                gap_pct=0.0,
+                gap_filter_active=False,
+                message=msg,
+            )
+            append_signals_to_csv([ev], line_sent=sent, now_dt=dt)
+            stats["WARN"] = stats.get("WARN", 0) + 1
+            last_bar_ts[symbol] = spike["bar_timestamp"]
+            last_sent_dt[symbol] = dt
+            triggered += 1
+        except Exception as exc:
+            logger.warning("  [1分K爆量檢查失敗] %s: %s", symbol, exc)
+
+    return triggered
+
+
+def seconds_until_next_1min_close(now: datetime, buffer_seconds: int = 5) -> float:
+    """計算距離下一分鐘整點＋buffer_seconds 秒還剩幾秒。"""
+    target = now.replace(second=0, microsecond=0) + timedelta(minutes=1, seconds=buffer_seconds)
+    return max(1.0, (target - now).total_seconds())
+
+
 def seconds_until_next_5min_close(now: datetime, buffer_seconds: int = 5) -> float:
     """計算距離下一個 5 分鐘整點＋buffer_seconds 秒還剩幾秒。"""
     next_min = ((now.minute // 5) + 1) * 5
@@ -1269,6 +1475,7 @@ def run_auto_morning_screen(
     top_n: int,
     min_early_vol: int,
     min_avg_range_20d: float = 3.5,
+    allow_leveraged_etf: bool = False,
     watchlist_file: Path,
     line_token: str,
     line_user_id: str,
@@ -1298,6 +1505,7 @@ def run_auto_morning_screen(
         top_n=top_n,
         min_early_volume_lots=min_early_vol,
         min_avg_range_20d_pct=min_avg_range_20d,
+        exclude_leveraged_inverse=not allow_leveraged_etf,
     )
     scope_desc = describe_screener_scope(cfg)
     today_str = datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d")
@@ -1460,6 +1668,12 @@ def main() -> int:
     parser.add_argument("--screen-top", type=int, default=5, help="搭配 --auto-screen，自動選股取前 N 檔（預設 5）")
     parser.add_argument("--screen-min-vol", type=int, default=3000, help="搭配 --auto-screen，早盤最低量門檻（張，預設 3000）")
     parser.add_argument("--screen-min-range", type=float, default=0.0, help="搭配 --auto-screen，近 20 日平均日振幅下限 %%（預設 0 關閉，符合 ETF 模式）")
+    parser.add_argument("--allow-leveraged-etf", action="store_true", help="搭配 --auto-screen，允許正2/反1 槓桿與反向型 ETF（預設排除）")
+    parser.add_argument("--no-1m-vol-spike", action="store_true", help="停用 1 分 K 爆量觀察提醒（預設啟用）")
+    parser.add_argument("--vol-spike-mult", type=float, default=5.0, help="1 分 K 爆量倍數門檻（預設 5.0 倍）")
+    parser.add_argument("--vol-spike-min-vol", type=float, default=50.0, help="1 分 K 爆量最低成交量門檻（張，預設 50）")
+    parser.add_argument("--vol-spike-baseline", choices=["prev5", "prev1"], default="prev5", help="1 分 K 爆量比較基準（預設 prev5=前5分均量，可改 prev1=前1分）")
+    parser.add_argument("--vol-spike-cooldown", type=int, default=15, help="同一檔 1 分 K 爆量提醒冷卻分鐘數（預設 15）")
     parser.add_argument("--fallback-env", action="store_true", help="搭配 --auto-screen，若早盤複篩為 0 檔時改監控 .env 預設清單")
     parser.add_argument("--a-only", action="store_true", help="僅推播 A 級起漲訊號（30日實測勝率最高，仍保留起跌與轉弱警訊）")
     parser.add_argument("--no-win-notify", action="store_true", help="停用 Windows 電腦桌面通知")
@@ -1553,6 +1767,7 @@ def main() -> int:
                 top_n=args.screen_top,
                 min_early_vol=args.screen_min_vol,
                 min_avg_range_20d=args.screen_min_range,
+                allow_leveraged_etf=args.allow_leveraged_etf,
                 watchlist_file=watchlist_path,
                 line_token=line_token,
                 line_user_id=line_user_id,
@@ -1609,6 +1824,10 @@ def main() -> int:
         lower2_notified: Set[str] = set()
         active_shorts: Dict[str, ActiveShortPosition] = {}
         short_traded_today: Set[str] = set()
+        symbol_meta_cache: Dict[str, Tuple[str, float]] = {}
+        vol_spike_last_bar_ts: Dict[str, str] = {}
+        vol_spike_last_sent_dt: Dict[str, datetime] = {}
+        enable_1m_spike = not args.no_1m_vol_spike
 
         if args.once:
             check_watchlist_once(
@@ -1630,18 +1849,44 @@ def main() -> int:
                 short_traded_today=short_traded_today,
                 manual_positions=manual_positions,
                 notified_manual_keys=notified_manual_keys,
+                symbol_meta_cache=symbol_meta_cache,
                 logger=logger,
             )
+            if enable_1m_spike:
+                check_1m_vol_spikes_once(
+                    session,
+                    list(watchlist) + [p.symbol for p in manual_positions],
+                    line_token,
+                    line_user_id,
+                    vol_spike_last_bar_ts,
+                    vol_spike_last_sent_dt,
+                    stats,
+                    symbol_meta_cache=symbol_meta_cache,
+                    multiplier=args.vol_spike_mult,
+                    min_volume=args.vol_spike_min_vol,
+                    baseline_mode=args.vol_spike_baseline,
+                    cooldown_minutes=args.vol_spike_cooldown,
+                    dry_run=args.dry_run,
+                    win_notify=win_notify,
+                    telegram_notify=telegram_notify,
+                    logger=logger,
+                )
             return 0
 
         start_now = datetime.now(TZ_TAIPEI)
         logger.info("富邦盤中監控已啟動（監控時段 09:20–13:25，按 Ctrl+C 結束）...")
+        spike_desc = (
+            f"1分K爆量觀察：啟用（{ '前1分' if args.vol_spike_baseline == 'prev1' else '前5分均量' } ≥ {args.vol_spike_mult:g}x、≥ {args.vol_spike_min_vol:g} 張、冷卻 {args.vol_spike_cooldown} 分）"
+            if enable_1m_spike
+            else "1分K爆量觀察：停用"
+        )
+        logger.info(spike_desc)
         start_msg = (
             f"🟢【盤中監控已啟動】\n"
             f"日期：{start_now.strftime('%Y-%m-%d')}（{start_now.strftime('%H:%M:%S')}）\n"
             f"清單來源：{watchlist_source}\n"
             f"監控標的：{', '.join(watchlist)}\n"
-            f"監控時段：09:20–13:25（每 5 分 K 收定檢查）\n"
+            f"監控時段：09:20–13:25（5 分 K 策略＋{ '1 分 K 爆量觀察' if enable_1m_spike else '純 5 分 K' }）\n"
             f"安全模式：僅行情通知，無自動下單"
         )
         send_line_message(
@@ -1672,6 +1917,7 @@ def main() -> int:
                         meta.get("oos_dir_auc_non_flat"), meta.get("oos_vol_auc_1pct"))
         auction_advised = (auction_model is None) or (start_hhmm >= 1325)
         consecutive_full_failures = 0
+        last_5m_slot: Optional[str] = None
         # 只要不是命令列 --watchlist 鎖死名單，盤中自動監聽 watchlist.txt 變更（存檔即生效免重開）
         enable_hot_reload = not bool(args.watchlist.strip())
         wl_mtime_ns: Optional[int] = (
@@ -1861,42 +2107,68 @@ def main() -> int:
                             logger=logger,
                         )
 
-            ok_cnt, err_cnt = check_watchlist_once(
-                session,
-                watchlist,
-                line_token,
-                line_user_id,
-                last_notified,
-                stats,
-                dry_run=args.dry_run,
-                dump_raw=args.dump_raw,
-                win_notify=win_notify,
-                telegram_notify=telegram_notify,
-                a_only=args.a_only,
-                rvol_baseline=rvol_baseline,
-                upper2_notified=upper2_notified,
-                lower2_notified=lower2_notified,
-                active_shorts=active_shorts,
-                short_traded_today=short_traded_today,
-                manual_positions=manual_positions,
-                notified_manual_keys=notified_manual_keys,
-                logger=logger,
-            )
+            curr_5m_slot = f"{now.hour:02d}:{(now.minute // 5) * 5:02d}"
+            if last_5m_slot != curr_5m_slot:
+                ok_cnt, err_cnt = check_watchlist_once(
+                    session,
+                    watchlist,
+                    line_token,
+                    line_user_id,
+                    last_notified,
+                    stats,
+                    dry_run=args.dry_run,
+                    dump_raw=args.dump_raw,
+                    win_notify=win_notify,
+                    telegram_notify=telegram_notify,
+                    a_only=args.a_only,
+                    rvol_baseline=rvol_baseline,
+                    upper2_notified=upper2_notified,
+                    lower2_notified=lower2_notified,
+                    active_shorts=active_shorts,
+                    short_traded_today=short_traded_today,
+                    manual_positions=manual_positions,
+                    notified_manual_keys=notified_manual_keys,
+                    symbol_meta_cache=symbol_meta_cache,
+                    logger=logger,
+                )
+                last_5m_slot = curr_5m_slot
 
-            if ok_cnt == 0 and err_cnt > 0:
-                consecutive_full_failures += 1
-                logger.warning("本輪查詢全數失敗（連續第 %d 次）。", consecutive_full_failures)
-                if consecutive_full_failures >= 2:
-                    try:
-                        session.reconnect()
-                        consecutive_full_failures = 0
-                    except Exception as recon_err:
-                        logger.error("自動重連富邦 API 失敗：%s", recon_err)
-            else:
-                consecutive_full_failures = 0
+                if ok_cnt == 0 and err_cnt > 0:
+                    consecutive_full_failures += 1
+                    logger.warning("本輪查詢全數失敗（連續第 %d 次）。", consecutive_full_failures)
+                    if consecutive_full_failures >= 2:
+                        try:
+                            session.reconnect()
+                            consecutive_full_failures = 0
+                        except Exception as recon_err:
+                            logger.error("自動重連富邦 API 失敗：%s", recon_err)
+                else:
+                    consecutive_full_failures = 0
+
+            if enable_1m_spike and 920 <= hhmm <= 1324:
+                check_1m_vol_spikes_once(
+                    session,
+                    list(watchlist) + [p.symbol for p in manual_positions],
+                    line_token,
+                    line_user_id,
+                    vol_spike_last_bar_ts,
+                    vol_spike_last_sent_dt,
+                    stats,
+                    symbol_meta_cache=symbol_meta_cache,
+                    multiplier=args.vol_spike_mult,
+                    min_volume=args.vol_spike_min_vol,
+                    baseline_mode=args.vol_spike_baseline,
+                    cooldown_minutes=args.vol_spike_cooldown,
+                    dry_run=args.dry_run,
+                    win_notify=win_notify,
+                    telegram_notify=telegram_notify,
+                    logger=logger,
+                )
 
             after_now = datetime.now(TZ_TAIPEI)
             wait_sec = seconds_until_next_5min_close(after_now, buffer_seconds=5)
+            if enable_1m_spike:
+                wait_sec = min(wait_sec, seconds_until_next_1min_close(after_now, buffer_seconds=5))
             # 確保在 13:25 連續撮合結束前約 90 秒（13:23:30）準時喚醒發送尾盤下單時機優化提醒
             if auction_model is not None and not auction_advised:
                 target_adv = after_now.replace(hour=13, minute=23, second=30, microsecond=0)

@@ -40,17 +40,30 @@ class FakeRestStock:
 class TestScreenerAndIntegration(unittest.TestCase):
     def test_is_eligible_ticker(self):
         cfg = ScreenerConfig()
-        # 預設：只限 ETF（00 開頭），排除一般上市個股
+        # 預設：只限一般型 ETF（00 開頭，排除正2/反1 L/R 與一般上市個股）
         self.assertTrue(is_eligible_ticker("0050", cfg))
         self.assertTrue(is_eligible_ticker("00878", cfg))
-        self.assertTrue(is_eligible_ticker("00631L", cfg))
-        self.assertTrue(is_eligible_ticker("00632R", cfg))
         self.assertTrue(is_eligible_ticker("00919", cfg))
+        self.assertTrue(is_eligible_ticker("00981A", cfg))
+        self.assertTrue(is_eligible_ticker("00991A", cfg))
         self.assertTrue(is_eligible_ticker("00687B", cfg))
+        self.assertFalse(is_eligible_ticker("00631L", cfg))
+        self.assertFalse(is_eligible_ticker("00685L", cfg))
+        self.assertFalse(is_eligible_ticker("00632R", cfg))
+        self.assertFalse(is_eligible_ticker("00664R", cfg))
+        self.assertFalse(is_eligible_ticker("00999X", cfg, name="測試台灣正2"))
+        self.assertFalse(is_eligible_ticker("00998X", cfg, name="測試台灣反1"))
         self.assertFalse(is_eligible_ticker("3481", cfg))
         self.assertFalse(is_eligible_ticker("2330", cfg))
         self.assertEqual(cfg.min_price, 0.0)
         self.assertEqual(cfg.max_price, float("inf"))
+
+        # 顯式允許槓反 ETF 或加入白名單時放行
+        cfg_allow_lr = ScreenerConfig(exclude_leveraged_inverse=False)
+        self.assertTrue(is_eligible_ticker("00631L", cfg_allow_lr))
+        self.assertTrue(is_eligible_ticker("00632R", cfg_allow_lr))
+        cfg_wl = ScreenerConfig(leveraged_etf_allowlist=("00631L",))
+        self.assertTrue(is_eligible_ticker("00631L", cfg_wl))
 
         # 切回個股模式：僅保留一般上市 4 碼個股或白名單 ETF
         cfg_stocks = ScreenerConfig(etf_only=False)
